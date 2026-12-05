@@ -66,3 +66,7 @@ python -m pytest -q
 ```
 
 Tests cover intake, deduplication, failed delivery persistence, manual and worker replay, dead-letter exhaustion and alerting, HMAC verification, admin access, and stats.
+
+## Packaged Blueprint & 72h Production Install
+
+- **Ready-to-Deploy Bundle (`$99` Blueprint / `$499` Done-For-You 72h VPS Install):** [Get Webhook DLQ Shield on Gumroad](https://pablian.gumroad.com/l/dtczmd) — includes packaged source zip (`Webhook_DLQ_Shield_v1.zip`) and optional 72-hour wired installation for GoHighLevel, HubSpot, Stripe, or n8n pipelines with Telegram/Slack alerting.
