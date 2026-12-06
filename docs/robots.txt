@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://pabloian92.github.io/webhook-dlq-shield/sitemap.xml

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <rect width="1200" height="630" fill="#f7f7f5"/>
+  <rect x="48" y="48" width="1104" height="534" rx="16" fill="#ffffff" stroke="#e4e4e0" stroke-width="2"/>
+  <rect x="88" y="92" width="340" height="38" rx="19" fill="#eef2ff"/>
+  <text x="258" y="117" text-anchor="middle" font-family="monospace" font-size="16" fill="#1d4ed8">CLIENT-SIDE ONLY · CSP LOCKED</text>
+  <text x="88" y="220" font-family="system-ui, sans-serif" font-size="54" font-weight="700" fill="#141413">Webhook DLQ &amp;</text>
+  <text x="88" y="286" font-family="system-ui, sans-serif" font-size="54" font-weight="700" fill="#d97706">Idempotency Reliability Lab</text>
+  <text x="88" y="356" font-family="system-ui, sans-serif" font-size="26" fill="#57534e">Audit Stripe, GoHighLevel, Shopify &amp; n8n payloads locally, derive SHA-256</text>
+  <text x="88" y="394" font-family="system-ui, sans-serif" font-size="26" fill="#57534e">idempotency keys, simulate outage backoff, and copy HMAC + DLQ guards.</text>
+  <text x="88" y="520" font-family="monospace" font-size="22" fill="#1d4ed8">pabloian92.github.io/webhook-dlq-shield/</text>
+</svg>

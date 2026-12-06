@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none';">
+  <title>Webhook DLQ &amp; Idempotency Reliability Lab — 100% Client-Side</title>
+  <meta name="description" content="Audit Stripe, GoHighLevel, Shopify, GitHub, and n8n webhook payloads locally. Generate deterministic SHA-256 idempotency keys, simulate exponential backoff + DLQ recovery, and copy HMAC guards.">
+  <link rel="canonical" href="https://pabloian92.github.io/webhook-dlq-shield/">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <meta property="og:title" content="Webhook DLQ &amp; Idempotency Reliability Lab">
+  <meta property="og:description" content="Test webhook payloads and headers 100% locally in your browser (CSP connect-src none). Catch missing HMAC signatures, replay hazards, and simulate DLQ outage recovery.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://pabloian92.github.io/webhook-dlq-shield/">
+  <meta property="og:image" content="https://pabloian92.github.io/webhook-dlq-shield/og-card.svg">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Webhook DLQ & Idempotency Reliability Lab",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Web Browser",
+    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+    "url": "https://pabloian92.github.io/webhook-dlq-shield/",
+    "description": "Zero-upload browser lab for auditing webhook payloads, generating deterministic SHA-256 idempotency keys, simulating retry backoff schedules, and generating HMAC/DLQ guards."
+  }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">DLQ</span>
+      <div>
+        <div class="brand-title">Webhook DLQ &amp; Idempotency Lab</div>
+        <div class="brand-sub">Stripe · GoHighLevel · Shopify · n8n Reliability Workbench</div>
+      </div>
+    </div>
+    <div class="trust-pill">Client-Side Only · CSP connect-src &apos;none&apos;</div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <h1>Stop silent webhook drops and duplicate CRM charges.</h1>
+      <p>Paste any webhook headers + JSON payload. Runs 8 reliability &amp; security checks locally in your browser, derives a deterministic SHA-256 idempotency key, simulates outage retry schedules, and generates copy-paste HMAC + SQLite WAL DLQ guards.</p>
+      <div class="sample-bar">
+        <button type="button" class="btn btn-amber" data-sample="ghlLeadDrop">Load Leaky GoHighLevel Lead</button>
+        <button type="button" class="btn btn-ghost" data-sample="stripeLeaky">Load Unverified Stripe Event</button>
+        <button type="button" class="btn btn-ghost" data-sample="hardenedStripe">Load Hardened Stripe (100)</button>
+      </div>
+    </section>
+
+    <section class="workspace">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>1. Webhook Input &amp; Outage Simulator</h2>
+          <button type="button" id="btnAudit" class="btn btn-primary">Analyze Payload</button>
+        </div>
+
+        <label class="field-label" for="headersInput">HTTP Headers (<code>Key: Value</code>)</label>
+        <textarea id="headersInput" class="editor-sm" spellcheck="false" placeholder="Stripe-Signature: t=...,v1=..."></textarea>
+
+        <label class="field-label" for="payloadInput">JSON Payload</label>
+        <textarea id="payloadInput" class="editor" spellcheck="false" placeholder='{"id":"evt_123","type":"invoice.payment_failed"}'></textarea>
+
+        <div class="sim-block">
+          <h3>Exponential Backoff &amp; DLQ Outage Simulator</h3>
+          <div class="sim-controls">
+            <label class="sim-field">
+              <span>Max Retries</span>
+              <input id="simAttempts" type="number" min="1" max="15" value="6">
+            </label>
+            <label class="sim-field">
+              <span>Base Delay (s)</span>
+              <input id="simBase" type="number" min="1" max="300" value="15">
+            </label>
+            <label class="sim-field">
+              <span>Outage (min)</span>
+              <input id="simOutage" type="number" min="0" max="240" value="12">
+            </label>
+          </div>
+          <div id="simSummary" class="sim-summary"></div>
+          <div class="table-wrap">
+            <table class="retry-table">
+              <thead>
+                <tr>
+                  <th>Attempt</th>
+                  <th>Backoff Delay</th>
+                  <th>Elapsed</th>
+                  <th>Outcome</th>
+                </tr>
+              </thead>
+              <tbody id="simBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>2. Audit Score, Idempotency Key &amp; Guard Code</h2>
+          <button type="button" id="btnCopyMd" class="btn btn-ghost">Copy Markdown</button>
+        </div>
+
+        <div class="score-strip">
+          <div class="score-box">
+            <strong id="scoreValue">--</strong>
+            <span>/ 100</span>
+          </div>
+          <div class="score-meta">
+            <div class="grade-row">
+              <span id="gradeBadge" class="grade-badge">--</span>
+              <span id="providerPill" class="provider-pill">generic</span>
+            </div>
+            <div class="stat-grid">
+              <div class="stat-card"><strong id="statCrit">0</strong><span>Critical</span></div>
+              <div class="stat-card"><strong id="statHigh">0</strong><span>High</span></div>
+              <div class="stat-card"><strong id="statMed">0</strong><span>Medium</span></div>
+              <div class="stat-card"><strong id="statBytes">0B</strong><span>Size</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="hash-box">
+          <div class="hash-head">
+            <span>Deterministic SHA-256 Idempotency Key</span>
+            <button type="button" id="btnCopyHash" class="btn btn-ghost btn-xs">Copy Hash</button>
+          </div>
+          <code id="hashOutput">--</code>
+        </div>
+
+        <div id="findingsList" class="finding-list" aria-live="polite"></div>
+
+        <div class="code-section">
+          <div class="tabs" role="tablist">
+            <button type="button" class="tab active" data-tab="fastapi" role="tab">FastAPI + SQLite WAL</button>
+            <button type="button" class="tab" data-tab="nodeExpress" role="tab">Node / Express</button>
+            <button type="button" class="tab" data-tab="n8nCode" role="tab">n8n Code Node</button>
+            <button type="button" id="btnCopySnippet" class="btn btn-amber btn-xs tab-copy">Copy Code</button>
+          </div>
+          <pre id="snippetOutput" class="code-block"></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="cta-band">
+      <h2>Deploy zero-loss webhook protection in production</h2>
+      <div class="cta-grid">
+        <article class="cta-card">
+          <h3>Webhook DLQ Shield Blueprint ($99 / $499 DFY)</h3>
+          <p>Production FastAPI + SQLite WAL intake, SHA-256 deduplication, automatic exponential-backoff replay, Telegram/Slack alerts, Docker Compose, and tests.</p>
+          <a class="btn btn-amber" href="https://pablian.gumroad.com/l/dtczmd" target="_blank" rel="noopener noreferrer">Get Webhook DLQ Shield</a>
+        </article>
+        <article class="cta-card">
+          <h3>Live Endpoint Auditor MCP ($0.05/audit)</h3>
+          <p>Verify live HTTPS webhook endpoints for SSRF resistance, TLS hygiene, HTTP latency, and signature rejection inside Claude/Cursor/n8n via Apify MCP.</p>
+          <a class="btn btn-primary" href="https://apify.com/pabloian92/mcp-n8n-reliability-auditor" target="_blank" rel="noopener noreferrer">Open Apify MCP Store</a>
+        </article>
+        <article class="cta-card">
+          <h3>Open-Source Core Repository</h3>
+          <p>Inspect the full FastAPI reference implementation, pytest suite, and Docker packaging on GitHub.</p>
+          <a class="btn btn-ghost" href="https://github.com/PabloIan92/webhook-dlq-shield" target="_blank" rel="noopener noreferrer">View on GitHub</a>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p>Built by <a href="https://github.com/PabloIan92" target="_blank" rel="noopener noreferrer">Pablo Ian Laurino</a> · 100% client-side execution · Payloads never leave your browser.</p>
+  </footer>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

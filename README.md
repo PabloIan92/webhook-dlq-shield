@@ -2,6 +2,10 @@
 
 **Zero-Loss Lead & Event Reconciliation Engine**
 
+> **Try the Free Client-Side Webhook DLQ & Idempotency Reliability Lab (CSP `connect-src 'none'`):**
+> **[https://pabloian92.github.io/webhook-dlq-shield/](https://pabloian92.github.io/webhook-dlq-shield/)** — Audit Stripe/GoHighLevel/Shopify/n8n payloads locally, compute deterministic SHA-256 idempotency keys, simulate outage backoff schedules, and copy HMAC + SQLite WAL guards.
+> **Production Blueprint ($99 / $499 DFY):** [https://pablian.gumroad.com/l/dtczmd](https://pablian.gumroad.com/l/dtczmd) · **Hosted MCP:** [Apify Store](https://apify.com/pabloian92/mcp-n8n-reliability-auditor)
+
 Webhook DLQ Shield receives inbound webhooks, saves each unique event before delivery, and forwards the original body to your automation or CRM endpoint. If the destination is unavailable, the event remains in a durable SQLite dead-letter queue with exponential backoff and can be replayed. It is designed for lead-generation teams, agencies, and SaaS products that need an auditable bridge between event producers and revenue workflows.
 
 ## Quickstart
