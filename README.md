@@ -1,20 +1,26 @@
 # Webhook DLQ Shield: Reliable Lead & Event Reconciliation Engine
+
+Webhook DLQ Shield is an open-source FastAPI and SQLite WAL dead-letter queue gateway and replay API that prevents lost webhooks with HMAC-SHA256 verification and idempotent retries.
+
 **For lead-generation teams, agencies, and SaaS products seeking auditable bridges between event producers and revenue workflows.**
-Try Webhook DLQ Shield for free, with transparent pricing: **Free Client-Side Webhook DLQ & Idempotency Reliability Lab** or **Production Blueprint ($99) / Done-For-You 72h VPS Install ($499)**. 
-[Deploy Webhook DLQ Shield now](https://pablian.gumroad.com/l/dtczmd)
+Try Webhook DLQ Shield for free (MIT License, 6 API endpoints, 7 pytest tests), with transparent pricing: **Free Client-Side Webhook DLQ & Idempotency Reliability Lab** or **Production Blueprint ($99) / Done-For-You 72h VPS Install ($499)**.
+[Deploy Webhook DLQ Shield now](https://pablian.gumroad.com/l/dtczmd) | [GitHub Repository](https://github.com/PabloIan92/webhook-dlq-shield)
 
 ## Problem Statement
 Webhook delivery failures can result in lost leads and revenue. Webhook DLQ Shield ensures zero-loss lead and event reconciliation by receiving inbound webhooks, saving each unique event before delivery, and forwarding the original body to your automation or CRM endpoint.
 
 ## Quickstart
-Get started in under 60 seconds:
+Get started in under 60 seconds with Docker:
 ```sh
+git clone https://github.com/PabloIan92/webhook-dlq-shield.git && cd webhook-dlq-shield
 cp .env.example .env
 docker compose up --build
 ```
-The API listens on port `8000`; interactive API documentation is at `/docs`.
+The API listens on port `8000`; interactive API documentation is at `/docs`. Run the automated test suite (`7 tests`) with `pytest -q`.
 
-## Concrete JSON Output Sample
+## Input / Output Schema
+
+### Intake Response (`POST /webhooks/{source}`)
 ```json
 {
   "status": "accepted",
@@ -22,16 +28,36 @@ The API listens on port `8000`; interactive API documentation is at `/docs`.
 }
 ```
 
+### Queue Telemetry Response (`GET /stats`)
+```json
+{
+  "received": 42,
+  "delivered": 39,
+  "deduplicated": 4,
+  "pending_retry": 2,
+  "dead_letter": 1
+}
+```
+
+### Dead-Letter Listing (`GET /dlq?limit=100&offset=0`)
+```json
+{
+  "events": [],
+  "limit": 100,
+  "offset": 0
+}
+```
+
 ## Trust & Privacy
-Webhook DLQ Shield is an open-source, locally executable solution that stores **zero credentials**. All data is stored in a local SQLite database, ensuring your data remains private and secure.
+Webhook DLQ Shield is an open-source (MIT License), locally executable solution that stores **zero credentials**. All data is stored in a local SQLite WAL database, ensuring your data remains private and secure.
 
 ## Comparison and Use Cases
-| Feature | Webhook DLQ Shield | Other Solutions |
-| --- | --- | --- |
-| Zero-loss lead and event reconciliation | | |
-| Auditable bridge between event producers and revenue workflows | | |
-| Open-source and locally executable | | |
-| Zero credentials stored | | |
+| Feature | Webhook DLQ Shield | Direct Unbuffered Webhook | Managed Cloud Queue |
+| --- | --- | --- | --- |
+| Zero-loss lead and event reconciliation | Yes (SQLite WAL journal) | No (drops on 5xx/timeout) | Yes (vendor-hosted) |
+| Idempotency & duplicate suppression | Yes (`X-Idempotency-Key` + SHA-256) | Manual | Paid tier |
+| Open-source and self-hosted via Docker | Yes (MIT License) | N/A | No (proprietary SaaS) |
+| Zero third-party credentials stored | Yes (local SQLite only) | N/A | No (external cloud keys) |
 
 ## FAQ and Troubleshooting
 Q: How do I handle delivery failures?
