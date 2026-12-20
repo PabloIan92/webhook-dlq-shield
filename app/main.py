@@ -41,7 +41,9 @@ def create_app(settings: Settings | None = None,
     app.state.settings = settings
 
     def require_admin(key: str | None) -> None:
-        if settings.admin_api_key and not hmac.compare_digest(key or "", settings.admin_api_key):
+        if settings.admin_api_key and not hmac.compare_digest(
+            (key or "").encode("utf-8", "surrogateescape"), settings.admin_api_key.encode()
+        ):
             raise HTTPException(status_code=401, detail="Invalid admin API key")
 
     @app.post("/webhooks/{source}")
@@ -59,7 +61,7 @@ def create_app(settings: Settings | None = None,
         if settings.webhook_secret:
             expected = hmac.new(settings.webhook_secret.encode(), payload, hashlib.sha256).hexdigest()
             supplied = (x_webhook_signature or "").removeprefix("sha256=")
-            if not hmac.compare_digest(expected, supplied):
+            if not hmac.compare_digest(expected.encode(), supplied.encode("utf-8", "surrogateescape")):
                 raise HTTPException(status_code=401, detail="Invalid webhook signature")
         if x_idempotency_key is not None and not (1 <= len(x_idempotency_key) <= 255):
             raise HTTPException(status_code=400, detail="Invalid idempotency key")
