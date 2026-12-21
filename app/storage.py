@@ -1,11 +1,23 @@
-"""Durable SQLite event journal and retry state machine."""
+"""Durable SQLite event journal, retry state machine, and structured trace store."""
 
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+from pathlib import Path
 import sqlite3
 import time
-import uuid
-from contextlib import contextmanager
-from pathlib import Path
 from typing import Any, Iterator
+import uuid
+
+
+VALID_EVENT_STATUSES = (
+    "pending_delivery",
+    "delivering",
+    "pending_retry",
+    "delivered",
+    "dead_letter",
+    "rejected_validation",
+)
 
 
 class Storage:
@@ -37,13 +49,14 @@ class Storage:
                     payload BLOB NOT NULL,
                     content_type TEXT NOT NULL,
                     status TEXT NOT NULL CHECK(status IN
-                        ('pending_delivery','delivering','pending_retry','delivered','dead_letter')),
+                        ('pending_delivery','delivering','pending_retry','delivered','dead_letter','rejected_validation')),
                     attempts INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
                     next_retry_at REAL,
                     lease_until REAL,
                     last_error TEXT,
+                    validation_errors TEXT,
                     UNIQUE(source, dedupe_key)
                 );
                 CREATE INDEX IF NOT EXISTS idx_events_retry ON events(status, next_retry_at);
@@ -53,11 +66,86 @@ class Storage:
                     value INTEGER NOT NULL DEFAULT 0
                 );
                 INSERT OR IGNORE INTO counters(name, value) VALUES ('deduplicated', 0);
+
+                CREATE TABLE IF NOT EXISTS traces (
+                    trace_id TEXT PRIMARY KEY,
+                    event_id TEXT,
+                    idempotency_key TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    validation_errors TEXT,
+                    latency_ms REAL NOT NULL,
+                    attempt INTEGER NOT NULL DEFAULT 0,
+                    http_status INTEGER,
+                    error TEXT,
+                    headers_redacted TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_traces_event ON traces(event_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_traces_source ON traces(source, created_at);
+                CREATE INDEX IF NOT EXISTS idx_traces_status ON traces(status, created_at);
+                CREATE INDEX IF NOT EXISTS idx_traces_idem ON traces(idempotency_key, created_at);
             """)
+            self._migrate_events_table_if_needed(db)
+
+    @staticmethod
+    def _migrate_events_table_if_needed(db: sqlite3.Connection) -> None:
+        row = db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='events'"
+        ).fetchone()
+        if not row or not row["sql"]:
+            return
+        ddl = row["sql"]
+        if "rejected_validation" in ddl and "validation_errors" in ddl:
+            return
+        cols = {r["name"] for r in db.execute("PRAGMA table_info(events)").fetchall()}
+        has_val_col = "validation_errors" in cols
+        val_select = "validation_errors" if has_val_col else "NULL"
+        db.executescript(f"""
+            BEGIN IMMEDIATE;
+            CREATE TABLE events_migrated (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                dedupe_key TEXT NOT NULL,
+                payload BLOB NOT NULL,
+                content_type TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN
+                    ('pending_delivery','delivering','pending_retry','delivered','dead_letter','rejected_validation')),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                next_retry_at REAL,
+                lease_until REAL,
+                last_error TEXT,
+                validation_errors TEXT,
+                UNIQUE(source, dedupe_key)
+            );
+            INSERT INTO events_migrated
+                (id, source, dedupe_key, payload, content_type, status, attempts,
+                 created_at, updated_at, next_retry_at, lease_until, last_error, validation_errors)
+            SELECT id, source, dedupe_key, payload, content_type, status, attempts,
+                   created_at, updated_at, next_retry_at, lease_until, last_error, {val_select}
+            FROM events;
+            DROP TABLE events;
+            ALTER TABLE events_migrated RENAME TO events;
+            CREATE INDEX IF NOT EXISTS idx_events_retry ON events(status, next_retry_at);
+            CREATE INDEX IF NOT EXISTS idx_events_lease ON events(status, lease_until);
+            COMMIT;
+        """)
 
     @staticmethod
     def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
         return dict(row) if row is not None else None
+
+    @staticmethod
+    def _decode_json_field(raw: str | None, default: Any) -> Any:
+        if not raw:
+            return default
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return default
 
     def insert_event(self, source: str, dedupe_key: str, payload: bytes,
                      content_type: str) -> tuple[dict[str, Any], bool]:
@@ -84,14 +172,50 @@ class Storage:
                 db.commit()
                 return event, False
 
+    def insert_rejected_event(self, source: str, dedupe_key: str, payload: bytes,
+                              content_type: str, validation_errors: list[dict[str, Any]],
+                              last_error: str | None) -> tuple[dict[str, Any], bool]:
+        """Idempotently persist a validation-rejected event in DLQ without forwarding."""
+        now = time.time()
+        event_id = str(uuid.uuid4())
+        errors_json = json.dumps(validation_errors, ensure_ascii=False)
+        err_text = (last_error or "")[:1000] or None
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                db.execute("""INSERT INTO events
+                    (id, source, dedupe_key, payload, content_type, status, attempts,
+                     created_at, updated_at, last_error, validation_errors)
+                    VALUES (?, ?, ?, ?, ?, 'rejected_validation', 0, ?, ?, ?, ?)""",
+                    (event_id, source, dedupe_key, payload, content_type, now, now,
+                     err_text, errors_json))
+                event = self._row(db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone())
+                db.commit()
+                return event, True
+            except sqlite3.IntegrityError:
+                event = self._row(db.execute(
+                    "SELECT * FROM events WHERE source=? AND dedupe_key=?",
+                    (source, dedupe_key)).fetchone())
+                if event is None:
+                    db.rollback()
+                    raise
+                db.execute("UPDATE counters SET value=value+1 WHERE name='deduplicated'")
+                db.commit()
+                return event, False
+
     def get_event(self, event_id: str) -> dict[str, Any] | None:
         with self.connect() as db:
             return self._row(db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone())
 
     def claim(self, event_id: str, lease_seconds: float, *, force: bool = False,
-              reset_dead: bool = False) -> dict[str, Any] | None:
+              reset_dead: bool = False, allow_rejected: bool = False) -> dict[str, Any] | None:
         now = time.time()
-        allowed = "('pending_delivery','pending_retry','dead_letter')" if reset_dead else "('pending_delivery','pending_retry')"
+        statuses = ["pending_delivery", "pending_retry"]
+        if reset_dead:
+            statuses.append("dead_letter")
+        if allow_rejected:
+            statuses.append("rejected_validation")
+        allowed = "(" + ",".join(f"'{s}'" for s in statuses) + ")"
         due_clause = "" if force else "AND (status='pending_delivery' OR next_retry_at<=?)"
         args: list[Any] = [now + lease_seconds, now, event_id]
         if not force:
@@ -99,7 +223,8 @@ class Storage:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             changed = db.execute(f"""UPDATE events SET status='delivering',
-                lease_until=?, updated_at=?, attempts=CASE WHEN status='dead_letter' THEN 1 ELSE attempts+1 END,
+                lease_until=?, updated_at=?,
+                attempts=CASE WHEN status IN ('dead_letter','rejected_validation') THEN 1 ELSE attempts+1 END,
                 next_retry_at=NULL, last_error=NULL
                 WHERE id=? AND status IN {allowed} {due_clause}""", args).rowcount
             row = self._row(db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()) if changed else None
@@ -142,28 +267,156 @@ class Storage:
                 (status, retry_at, error[:1000] if error else None, now, event_id, attempts)).rowcount
         return status if changed else None
 
-    def list_failed(self, limit: int, offset: int) -> list[dict[str, Any]]:
+    def list_failed(self, limit: int, offset: int, *,
+                    status: str | None = None) -> list[dict[str, Any]]:
+        target_statuses = ("pending_retry", "dead_letter", "rejected_validation")
         with self.connect() as db:
-            rows = db.execute("""SELECT id, source, status, attempts, created_at,
-                updated_at, next_retry_at, last_error FROM events
-                WHERE status IN ('pending_retry','dead_letter')
-                ORDER BY created_at DESC LIMIT ? OFFSET ?""", (limit, offset)).fetchall()
-            return [dict(row) for row in rows]
+            if status is not None:
+                rows = db.execute("""SELECT id, source, dedupe_key, status, attempts, created_at,
+                    updated_at, next_retry_at, last_error, validation_errors FROM events
+                    WHERE status=?
+                    ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?""",
+                    (status, limit, offset)).fetchall()
+            else:
+                placeholders = ",".join("?" for _ in target_statuses)
+                rows = db.execute(f"""SELECT id, source, dedupe_key, status, attempts, created_at,
+                    updated_at, next_retry_at, last_error, validation_errors FROM events
+                    WHERE status IN ({placeholders})
+                    ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?""",
+                    (*target_statuses, limit, offset)).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["idempotency_key"] = item.pop("dedupe_key")
+            item["failure_category"] = (
+                "rejected_validation" if item["status"] == "rejected_validation" else "failed_delivery"
+            )
+            item["validation_errors"] = self._decode_json_field(item.get("validation_errors"), [])
+            items.append(item)
+        return items
 
     def replay_candidates(self, limit: int) -> list[str]:
         with self.connect() as db:
             return [row["id"] for row in db.execute("""SELECT id FROM events
                 WHERE status='pending_retry' ORDER BY next_retry_at LIMIT ?""", (limit,))]
 
-    def stats(self) -> dict[str, int]:
+    def stats(self, *, include_validation: bool = False) -> dict[str, int]:
         with self.connect() as db:
             counts = {row["status"]: row["count"] for row in db.execute(
                 "SELECT status, COUNT(*) AS count FROM events GROUP BY status")}
             deduplicated = db.execute("SELECT value FROM counters WHERE name='deduplicated'").fetchone()["value"]
-        return {
-            "received": sum(counts.values()),
+            trace_count = db.execute("SELECT COUNT(*) AS c FROM traces").fetchone()["c"] if include_validation else 0
+        accepted_total = (
+            counts.get("pending_delivery", 0)
+            + counts.get("delivering", 0)
+            + counts.get("pending_retry", 0)
+            + counts.get("delivered", 0)
+            + counts.get("dead_letter", 0)
+        )
+        result = {
+            "received": accepted_total,
             "delivered": counts.get("delivered", 0),
             "deduplicated": deduplicated,
             "pending_retry": counts.get("pending_retry", 0) + counts.get("pending_delivery", 0) + counts.get("delivering", 0),
             "dead_letter": counts.get("dead_letter", 0),
         }
+        if include_validation:
+            result["rejected_validation"] = counts.get("rejected_validation", 0)
+            result["total_traces"] = trace_count
+        return result
+
+    def record_trace(
+        self,
+        *,
+        event_id: str | None,
+        idempotency_key: str,
+        source: str,
+        stage: str,
+        status: str,
+        latency_ms: float,
+        attempt: int = 0,
+        http_status: int | None = None,
+        validation_errors: list[dict[str, Any]] | None = None,
+        error: str | None = None,
+        headers_redacted: dict[str, str] | None = None,
+        trace_id: str | None = None,
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist a LangSmith-style structured execution trace."""
+        tid = trace_id or str(uuid.uuid4())
+        ts = created_at or datetime.now(timezone.utc).isoformat()
+        val_json = json.dumps(validation_errors or [], ensure_ascii=False)
+        hdr_json = json.dumps(headers_redacted or {}, ensure_ascii=False)
+        lat = round(max(0.0, float(latency_ms)), 3)
+        err_text = (error or "")[:1000] or None
+        with self.connect() as db:
+            db.execute("""INSERT INTO traces
+                (trace_id, event_id, idempotency_key, source, stage, status,
+                 validation_errors, latency_ms, attempt, http_status, error,
+                 headers_redacted, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (tid, event_id, idempotency_key, source, stage, status,
+                 val_json, lat, int(attempt), http_status, err_text, hdr_json, ts))
+        return {
+            "trace_id": tid,
+            "event_id": event_id,
+            "idempotency_key": idempotency_key,
+            "source": source,
+            "stage": stage,
+            "status": status,
+            "validation_errors": validation_errors or [],
+            "latency_ms": lat,
+            "attempt": int(attempt),
+            "http_status": http_status,
+            "error": err_text,
+            "headers_redacted": headers_redacted or {},
+            "created_at": ts,
+        }
+
+    def _format_trace_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["validation_errors"] = self._decode_json_field(item.get("validation_errors"), [])
+        item["headers_redacted"] = self._decode_json_field(item.get("headers_redacted"), {})
+        return item
+
+    def list_traces(
+        self,
+        limit: int = 100,
+        offset: int = 0,
+        *,
+        source: str | None = None,
+        status: str | None = None,
+        event_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        clauses: list[str] = []
+        args: list[Any] = []
+        if source is not None:
+            clauses.append("source=?")
+            args.append(source)
+        if status is not None:
+            clauses.append("status=?")
+            args.append(status)
+        if event_id is not None:
+            clauses.append("event_id=?")
+            args.append(event_id)
+        if idempotency_key is not None:
+            clauses.append("idempotency_key=?")
+            args.append(idempotency_key)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self.connect() as db:
+            total = db.execute(f"SELECT COUNT(*) AS c FROM traces {where}", args).fetchone()["c"]
+            rows = db.execute(
+                f"""SELECT * FROM traces {where}
+                    ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?""",
+                (*args, limit, offset),
+            ).fetchall()
+        return [self._format_trace_row(row) for row in rows], total
+
+    def get_event_traces(self, event_id: str) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM traces WHERE event_id=? ORDER BY created_at ASC, rowid ASC",
+                (event_id,),
+            ).fetchall()
+        return [self._format_trace_row(row) for row in rows]

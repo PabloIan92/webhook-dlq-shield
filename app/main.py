@@ -5,13 +5,20 @@ from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import re
+import time
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 import httpx
 
 from app.config import Settings, load_settings
-from app.storage import Storage
+from app.storage import Storage, VALID_EVENT_STATUSES
+from app.validation import (
+    compute_idempotency_key,
+    resolve_idempotency_headers,
+    sanitize_headers,
+    validate_webhook_payload,
+)
 from app.worker import ReplayWorker
 
 
@@ -36,7 +43,7 @@ def create_app(settings: Settings | None = None,
                 except asyncio.CancelledError:
                     pass
 
-    app = FastAPI(title="Webhook DLQ Shield", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="Webhook DLQ Shield", version="1.1.0", lifespan=lifespan)
     app.state.storage = storage
     app.state.settings = settings
 
@@ -46,49 +53,190 @@ def create_app(settings: Settings | None = None,
 
     @app.post("/webhooks/{source}")
     async def intake(source: str, request: Request,
-                     x_webhook_signature: str | None = Header(default=None),
-                     x_idempotency_key: str | None = Header(default=None)):
+                     x_webhook_signature: str | None = Header(default=None)):
+        t0 = time.perf_counter()
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", source):
             raise HTTPException(status_code=400, detail="Invalid source")
+
+        explicit_key, key_error = resolve_idempotency_headers(request.headers)
+        if key_error:
+            raise HTTPException(status_code=400, detail=key_error)
+
+        redacted_headers = sanitize_headers(request.headers)
+        content_type = request.headers.get("content-type", "application/octet-stream")[:200]
+
         body = bytearray()
+        hasher = hashlib.sha256(f"{source}:".encode("utf-8"))
+        exceeded = False
+        hashed_bytes = 0
+        hash_cap = max(settings.max_payload_bytes * 4, 1_048_576)
+
         async for chunk in request.stream():
-            if len(body) + len(chunk) > settings.max_payload_bytes:
-                raise HTTPException(status_code=413, detail="Payload too large")
-            body.extend(chunk)
+            if not exceeded and len(body) + len(chunk) <= settings.max_payload_bytes:
+                body.extend(chunk)
+                hasher.update(chunk)
+                hashed_bytes += len(chunk)
+            else:
+                exceeded = True
+                if len(body) < settings.max_payload_bytes:
+                    take = settings.max_payload_bytes - len(body)
+                    body.extend(chunk[:take])
+                if hashed_bytes < hash_cap:
+                    remaining = hash_cap - hashed_bytes
+                    hasher.update(chunk[:remaining])
+                    hashed_bytes += len(chunk)
+
+        if exceeded:
+            dedupe_key = explicit_key or hasher.hexdigest()
+            errors = [{
+                "field": "body",
+                "code": "payload_too_large",
+                "message": f"Payload exceeds max_payload_bytes ({settings.max_payload_bytes})",
+            }]
+            event, inserted = storage.insert_rejected_event(
+                source, dedupe_key, bytes(body), content_type, errors, errors[0]["message"]
+            )
+            trace = storage.record_trace(
+                event_id=event["id"],
+                idempotency_key=dedupe_key,
+                source=source,
+                stage="validation",
+                status="rejected_validation",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                attempt=0,
+                http_status=413,
+                validation_errors=errors,
+                error=errors[0]["message"],
+                headers_redacted=redacted_headers,
+            )
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "detail": "Payload too large",
+                    "status": "rejected_validation",
+                    "event_id": event["id"],
+                    "idempotency_key": dedupe_key,
+                    "deduplicated": not inserted,
+                    "errors": errors,
+                },
+                headers={"X-Trace-Id": trace["trace_id"], "X-Idempotency-Key": dedupe_key},
+            )
+
         payload = bytes(body)
+        dedupe_key = explicit_key or compute_idempotency_key(source, payload)
+
         if settings.webhook_secret:
             expected = hmac.new(settings.webhook_secret.encode(), payload, hashlib.sha256).hexdigest()
             supplied = (x_webhook_signature or "").removeprefix("sha256=")
             if not hmac.compare_digest(expected, supplied):
+                storage.record_trace(
+                    event_id=None,
+                    idempotency_key=dedupe_key,
+                    source=source,
+                    stage="auth",
+                    status="rejected_auth",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    attempt=0,
+                    http_status=401,
+                    validation_errors=[{
+                        "field": "header:X-Webhook-Signature",
+                        "code": "invalid_signature",
+                        "message": "Invalid webhook signature",
+                    }],
+                    error="Invalid webhook signature",
+                    headers_redacted=redacted_headers,
+                )
                 raise HTTPException(status_code=401, detail="Invalid webhook signature")
-        if x_idempotency_key is not None and not (1 <= len(x_idempotency_key) <= 255):
-            raise HTTPException(status_code=400, detail="Invalid idempotency key")
-        dedupe_key = x_idempotency_key or hashlib.sha256(payload).hexdigest()
+
+        validation = validate_webhook_payload(payload, request.headers, source, settings)
+        if not validation.valid:
+            event, inserted = storage.insert_rejected_event(
+                source, dedupe_key, payload, content_type,
+                validation.errors, validation.summary,
+            )
+            trace = storage.record_trace(
+                event_id=event["id"],
+                idempotency_key=dedupe_key,
+                source=source,
+                stage="validation",
+                status="rejected_validation",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                attempt=0,
+                http_status=validation.http_status,
+                validation_errors=validation.errors,
+                error=validation.summary,
+                headers_redacted=redacted_headers,
+            )
+            return JSONResponse(
+                status_code=validation.http_status,
+                content={
+                    "detail": "Payload validation failed",
+                    "status": "rejected_validation",
+                    "event_id": event["id"],
+                    "idempotency_key": dedupe_key,
+                    "deduplicated": not inserted,
+                    "errors": validation.errors,
+                },
+                headers={"X-Trace-Id": trace["trace_id"], "X-Idempotency-Key": dedupe_key},
+            )
+
         event, inserted = storage.insert_event(
-            source, dedupe_key, payload,
-            request.headers.get("content-type", "application/octet-stream")[:200],
+            source, dedupe_key, payload, content_type,
         )
         if not inserted:
-            return JSONResponse(status_code=200, content={"status": "duplicate_ignored", "event_id": event["id"]})
+            trace = storage.record_trace(
+                event_id=event["id"],
+                idempotency_key=dedupe_key,
+                source=source,
+                stage="intake",
+                status="duplicate_ignored",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                attempt=0,
+                http_status=200,
+                validation_errors=[],
+                headers_redacted=redacted_headers,
+            )
+            return JSONResponse(
+                status_code=200,
+                content={"status": "duplicate_ignored", "event_id": event["id"]},
+                headers={"X-Trace-Id": trace["trace_id"], "X-Idempotency-Key": dedupe_key},
+            )
+
         claimed = storage.claim(event["id"], settings.delivery_lease_seconds)
         if claimed:
-            await request.app.state.worker.deliver(claimed)
-        return JSONResponse(status_code=202, content={"status": "accepted", "event_id": event["id"]})
+            await request.app.state.worker.deliver(
+                claimed, stage="delivery", headers_redacted=redacted_headers
+            )
+        return JSONResponse(
+            status_code=202,
+            content={"status": "accepted", "event_id": event["id"]},
+            headers={"X-Idempotency-Key": dedupe_key},
+        )
 
     @app.get("/dlq")
     def list_dlq(x_admin_api_key: str | None = Header(default=None),
                  limit: int = Query(default=100, ge=1, le=500),
-                 offset: int = Query(default=0, ge=0)):
+                 offset: int = Query(default=0, ge=0),
+                 status: str | None = Query(default=None)):
         require_admin(x_admin_api_key)
-        return {"events": storage.list_failed(limit, offset), "limit": limit, "offset": offset}
+        if status is not None and status not in VALID_EVENT_STATUSES:
+            raise HTTPException(status_code=400, detail="Invalid status filter")
+        return {
+            "events": storage.list_failed(limit, offset, status=status),
+            "limit": limit,
+            "offset": offset,
+        }
 
     @app.post("/dlq/replay")
     async def replay_all(request: Request, x_admin_api_key: str | None = Header(default=None),
                          limit: int = Query(default=100, ge=1, le=500)):
         require_admin(x_admin_api_key)
+        redacted_headers = sanitize_headers(request.headers)
         results = []
         for event_id in storage.replay_candidates(limit):
-            status = await request.app.state.worker.replay_event(event_id)
+            status = await request.app.state.worker.replay_event(
+                event_id, headers_redacted=redacted_headers
+            )
             if status:
                 results.append({"event_id": event_id, "status": status})
         return {"replayed": len(results), "results": results}
@@ -96,19 +244,116 @@ def create_app(settings: Settings | None = None,
     @app.post("/dlq/{event_id}/replay")
     async def replay_one(event_id: str, request: Request,
                          x_admin_api_key: str | None = Header(default=None)):
+        t0 = time.perf_counter()
         require_admin(x_admin_api_key)
+        redacted_headers = sanitize_headers(request.headers)
         event = storage.get_event(event_id)
         if event is None:
             raise HTTPException(status_code=404, detail="Event not found")
-        status = await request.app.state.worker.replay_event(event_id, reset_dead=True)
+
+        if event["status"] == "delivered":
+            trace = storage.record_trace(
+                event_id=event["id"],
+                idempotency_key=event["dedupe_key"],
+                source=event["source"],
+                stage="replay",
+                status="already_delivered",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                attempt=event["attempts"],
+                http_status=200,
+                validation_errors=[],
+                headers_redacted=redacted_headers,
+            )
+            return {
+                "event_id": event_id,
+                "status": "already_delivered",
+                "replayed": False,
+                "trace_id": trace["trace_id"],
+            }
+
+        if event["status"] == "rejected_validation":
+            if len(event["payload"]) > settings.max_payload_bytes:
+                errors = [{
+                    "field": "body",
+                    "code": "payload_too_large",
+                    "message": f"Payload exceeds max_payload_bytes ({settings.max_payload_bytes})",
+                }]
+            else:
+                recheck = validate_webhook_payload(
+                    event["payload"],
+                    {"content-type": event["content_type"]},
+                    event["source"],
+                    settings,
+                )
+                errors = [] if recheck.valid else recheck.errors
+            if errors:
+                trace = storage.record_trace(
+                    event_id=event["id"],
+                    idempotency_key=event["dedupe_key"],
+                    source=event["source"],
+                    stage="replay",
+                    status="rejected_validation",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    attempt=event["attempts"],
+                    http_status=422,
+                    validation_errors=errors,
+                    error="Event failed validation on replay",
+                    headers_redacted=redacted_headers,
+                )
+                return JSONResponse(
+                    status_code=422,
+                    content={
+                        "detail": "Event failed validation on replay",
+                        "event_id": event_id,
+                        "status": "rejected_validation",
+                        "errors": errors,
+                        "trace_id": trace["trace_id"],
+                    },
+                )
+            status = await request.app.state.worker.replay_event(
+                event_id, allow_rejected=True, headers_redacted=redacted_headers
+            )
+            if status is None:
+                raise HTTPException(status_code=409, detail="Event is not replayable")
+            return {"event_id": event_id, "status": status}
+
+        status = await request.app.state.worker.replay_event(
+            event_id, reset_dead=True, headers_redacted=redacted_headers
+        )
         if status is None:
             raise HTTPException(status_code=409, detail="Event is not replayable")
         return {"event_id": event_id, "status": status}
 
-    @app.get("/stats")
-    def stats(x_admin_api_key: str | None = Header(default=None)):
+    @app.get("/traces")
+    def list_traces(
+        x_admin_api_key: str | None = Header(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+        source: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        event_id: str | None = Query(default=None),
+        idempotency_key: str | None = Query(default=None),
+    ):
         require_admin(x_admin_api_key)
-        return storage.stats()
+        traces, total = storage.list_traces(
+            limit, offset,
+            source=source, status=status, event_id=event_id, idempotency_key=idempotency_key,
+        )
+        return {"traces": traces, "limit": limit, "offset": offset, "total": total}
+
+    @app.get("/dlq/{event_id}/traces")
+    def event_traces(event_id: str, x_admin_api_key: str | None = Header(default=None)):
+        require_admin(x_admin_api_key)
+        event = storage.get_event(event_id)
+        if event is None:
+            raise HTTPException(status_code=404, detail="Event not found")
+        return {"event_id": event_id, "traces": storage.get_event_traces(event_id)}
+
+    @app.get("/stats")
+    def stats(x_admin_api_key: str | None = Header(default=None),
+              include_validation: bool = Query(default=False)):
+        require_admin(x_admin_api_key)
+        return storage.stats(include_validation=include_validation)
 
     @app.get("/health")
     def health():

@@ -83,11 +83,13 @@ flowchart LR
 ## API
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/webhooks/{source}` | Persist and forward a webhook. Returns `202 {"status":"accepted","event_id":"..."}` for a new event, or `200 {"status":"duplicate_ignored","event_id":"..."}` for a duplicate. |
-| `GET` | `/dlq?limit=100&offset=0` | List events in `pending_retry` or `dead_letter`, with retry time, attempts, and last error. |
-| `POST` | `/dlq/replay?limit=100` | Immediately replay up to `limit` pending retry events. |
-| `POST` | `/dlq/{event_id}/replay` | Immediately replay one failed event. A dead-letter event is given a fresh retry budget. |
-| `GET` | `/stats` | Return `received`, `delivered`, `deduplicated`, `pending_retry`, and `dead_letter`. |
+| `POST` | `/webhooks/{source}` | Validate, persist, and forward a webhook. Returns `202 {"status":"accepted","event_id":"..."}` for a new event, `200 {"status":"duplicate_ignored","event_id":"..."}` for a duplicate (`Idempotency-Key` / `X-Idempotency-Key` or SHA-256 of `source + payload`), or `413`/`415`/`422` (`rejected_validation` in DLQ) before forwarding if validation fails. |
+| `GET` | `/dlq?limit=100&offset=0&status=...` | List events in `pending_retry`, `dead_letter`, or `rejected_validation`, with `idempotency_key`, `failure_category`, `validation_errors`, attempts, and last error. |
+| `POST` | `/dlq/replay?limit=100` | Immediately replay up to `limit` pending retry events (`rejected_validation` events are never auto-forwarded). |
+| `POST` | `/dlq/{event_id}/replay` | Idempotently replay one failed event (returns `already_delivered` without duplicate upstream calls if already delivered; re-validates `rejected_validation` events before forwarding). |
+| `GET` | `/traces?limit=100&offset=0` | Read-only LangSmith-style structured traces (`trace_id`, `idempotency_key`, `source`, `status`, `validation_errors`, `latency_ms`, `attempt`, `http_status`, `created_at`) with sensitive headers redacted. |
+| `GET` | `/dlq/{event_id}/traces` | List chronological execution and validation traces for a specific event. |
+| `GET` | `/stats` | Return `received`, `delivered`, `deduplicated`, `pending_retry`, and `dead_letter` (pass `?include_validation=true` for `rejected_validation` and `total_traces`). |
 | `GET` | `/health` | Check API and SQLite availability. |
 
 Example intake:
