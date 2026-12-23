@@ -58,7 +58,10 @@ def test_explicit_key_is_scoped_by_source(factory):
     with TestClient(app) as client:
         headers = {"X-Idempotency-Key": "lead-123"}
         assert client.post("/webhooks/a", content=b"one", headers=headers).status_code == 202
-        assert client.post("/webhooks/a", content=b"two", headers=headers).json()["status"] == "duplicate_ignored"
+        assert client.post("/webhooks/a", content=b"one", headers=headers).json()["status"] == "duplicate_ignored"
+        conflict = client.post("/webhooks/a", content=b"two", headers=headers)
+        assert conflict.status_code == 409
+        assert conflict.json()["status"] == "idempotency_conflict"
         assert client.post("/webhooks/b", content=b"one", headers=headers).status_code == 202
         assert client.get("/stats").json()["received"] == 2
 

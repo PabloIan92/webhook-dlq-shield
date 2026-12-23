@@ -402,3 +402,81 @@ def test_load_settings_parses_validation_env(monkeypatch, tmp_path):
     assert cfg.required_fields == ("event", "data")
     assert cfg.allowed_fields == ("event", "data", "ts")
     assert cfg.payload_schema == {"type": "object", "additionalProperties": False}
+
+
+# --- Idempotency canonical payload hash tests ---
+
+def test_idempotency_key_with_reordered_json_returns_duplicate_ignored(factory):
+    """Same Idempotency-Key with reordered JSON keys and whitespace returns 200 duplicate_ignored (no false alarm)."""
+    app = factory(lambda req: httpx.Response(200))
+    with TestClient(app) as client:
+        first = client.post(
+            "/webhooks/leads",
+            content=b'{"lead":1}',
+            headers={"Idempotency-Key": "reorder-key-1"},
+        )
+        assert first.status_code == 202
+        event_id = first.json()["event_id"]
+
+        second = client.post(
+            "/webhooks/leads",
+            content=b'{"lead": 1}',
+            headers={"Idempotency-Key": "reorder-key-1"},
+        )
+        assert second.status_code == 200
+        assert second.json() == {"status": "duplicate_ignored", "event_id": event_id}
+
+
+def test_idempotency_key_with_mutated_payload_returns_409(factory):
+    """Same Idempotency-Key with mutated JSON parameter returns 409 idempotency_conflict and records a trace."""
+    app = factory(lambda req: httpx.Response(200))
+    with TestClient(app) as client:
+        first = client.post(
+            "/webhooks/leads",
+            content=b'{"lead":1}',
+            headers={"Idempotency-Key": "mutate-key-1"},
+        )
+        assert first.status_code == 202
+        event_id = first.json()["event_id"]
+
+        second = client.post(
+            "/webhooks/leads",
+            content=b'{"lead":2}',
+            headers={"Idempotency-Key": "mutate-key-1"},
+        )
+        assert second.status_code == 409
+        assert second.json()["status"] == "idempotency_conflict"
+
+
+def test_idempotency_key_with_webhook_secret_and_reordered_json(factory):
+    """With webhook_secret enabled, HMAC-SHA256 verified on exact raw bytes while reordered JSON with same Idempotency-Key returns 200 duplicate_ignored."""
+    import hmac as hmac_mod
+    import hashlib
+
+    app = factory(
+        lambda req: httpx.Response(200),
+        webhook_secret="whsec-test",
+        admin_api_key="admin",
+    )
+    with TestClient(app, headers={"X-Admin-Api-Key": "admin"}) as client:
+        first = client.post(
+            "/webhooks/leads",
+            content=b'{"lead":1}',
+            headers={
+                "Idempotency-Key": "secret-key-1",
+                "X-Webhook-Signature": "sha256=" + hmac_mod.new(b"whsec-test", b'{"lead":1}', hashlib.sha256).hexdigest(),
+            },
+        )
+        assert first.status_code == 202
+        event_id = first.json()["event_id"]
+
+        second = client.post(
+            "/webhooks/leads",
+            content=b'{"lead": 1}',
+            headers={
+                "Idempotency-Key": "secret-key-1",
+                "X-Webhook-Signature": "sha256=" + hmac_mod.new(b"whsec-test", b'{"lead": 1}', hashlib.sha256).hexdigest(),
+            },
+        )
+        assert second.status_code == 200
+        assert second.json() == {"status": "duplicate_ignored", "event_id": event_id}

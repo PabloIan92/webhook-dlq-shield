@@ -14,6 +14,7 @@ import httpx
 from app.config import Settings, load_settings
 from app.storage import Storage, VALID_EVENT_STATUSES
 from app.validation import (
+    compute_canonical_payload_hash,
     compute_idempotency_key,
     resolve_idempotency_headers,
     sanitize_headers,
@@ -184,6 +185,34 @@ def create_app(settings: Settings | None = None,
             source, dedupe_key, payload, content_type,
         )
         if not inserted:
+            existing_payload_hash = compute_canonical_payload_hash(bytes(event["payload"]))
+            new_payload_hash = compute_canonical_payload_hash(payload)
+            if existing_payload_hash != new_payload_hash:
+                # Idempotency key reused with a different payload
+                trace = storage.record_trace(
+                    event_id=event["id"],
+                    idempotency_key=dedupe_key,
+                    source=source,
+                    stage="intake",
+                    status="idempotency_conflict",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    attempt=0,
+                    http_status=409,
+                    validation_errors=[],
+                    error="Idempotency key reused with a different payload",
+                    headers_redacted=redacted_headers,
+                )
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "detail": "Idempotency key reused with a different payload",
+                        "status": "idempotency_conflict",
+                        "event_id": event["id"],
+                        "idempotency_key": dedupe_key,
+                    },
+                    headers={"X-Trace-Id": trace["trace_id"], "X-Idempotency-Key": dedupe_key},
+                )
+            # Canonical forms match: true duplicate, return 200 duplicate_ignored
             trace = storage.record_trace(
                 event_id=event["id"],
                 idempotency_key=dedupe_key,

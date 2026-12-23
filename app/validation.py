@@ -105,6 +105,22 @@ def compute_idempotency_key(source: str, payload: bytes) -> str:
     return hasher.hexdigest()
 
 
+def compute_canonical_payload_hash(payload: bytes) -> str:
+    """Compute a canonical hash for payload idempotency comparison.
+
+    Parses valid UTF-8 JSON and re-serializes with sort_keys=True,
+    separators=(',', ':'), ensure_ascii=False. If the payload is not
+    valid UTF-8 JSON, falls back to hashing the raw bytes.
+    """
+    try:
+        decoded = payload.decode("utf-8")
+        parsed = json.loads(decoded)
+        canonical = json.dumps(parsed, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return hashlib.sha256(payload).hexdigest()
+
+
 def resolve_idempotency_headers(headers: Mapping[str, str]) -> tuple[str | None, str | None]:
     """Extract Idempotency-Key / X-Idempotency-Key; returns (key, error_message)."""
     std_key = headers.get("idempotency-key")
