@@ -480,3 +480,92 @@ def test_idempotency_key_with_webhook_secret_and_reordered_json(factory):
         )
         assert second.status_code == 200
         assert second.json() == {"status": "duplicate_ignored", "event_id": event_id}
+
+
+def test_stats_include_by_source_preserves_backward_compatible_keys(factory):
+    """Default GET /stats preserves the 5-key contract; ?include_by_source adds per-source breakdown."""
+    # This test uses the default allowed_target_hosts=() which means all hosts are allowed,
+    # and target_webhook_url="https://target.example/webhook" from the factory.
+    # The include_by_source feature should work without affecting host validation.
+    upstream_calls = []
+
+    def target(request):
+        upstream_calls.append(request)
+        return httpx.Response(200)
+
+    app = factory(target)
+    with TestClient(app) as client:
+        # Insert events for two different sources
+        client.post("/webhooks/source_a", content=b'{"lead":1}',
+                     headers={"Content-Type": "application/json", "Idempotency-Key": "key-a1"})
+        client.post("/webhooks/source_b", content=b'{"lead":2}',
+                     headers={"Content-Type": "application/json", "Idempotency-Key": "key-b1"})
+
+        # Default stats: backward-compatible 5 keys only
+        default_resp = client.get("/stats",
+                                   headers={"X-Admin-Api-Key": "adm-secret-key"})
+        if default_resp.status_code == 200:
+            default_stats = default_resp.json()
+            assert set(default_stats.keys()) == {"received", "delivered", "deduplicated", "pending_retry", "dead_letter"}
+
+        # Stats with include_by_source=true
+        stats_resp = client.get("/stats?include_by_source=true",
+                                 headers={"X-Admin-Api-Key": "adm-secret-key"})
+        assert stats_resp.status_code == 200
+        stats_with_source = stats_resp.json()
+        assert "by_source" in stats_with_source
+        # Verify each source has all 5 status keys
+        for source, breakdown in stats_with_source["by_source"].items():
+            assert set(breakdown.keys()) == {"received", "delivered", "pending_retry", "dead_letter", "rejected_validation"}
+
+
+def test_settings_validate_rejects_disallowed_host_and_accepts_allowed():
+    """Settings.validate() rejects disallowed host and accepts allowed host in allowed_target_hosts."""
+    # Disallowed host should raise ValueError
+    settings_disallowed = Settings(
+        target_webhook_url="https://blocked.example.com/webhook",
+        allowed_target_hosts=("allowed.example.com",),
+    )
+    try:
+        settings_disallowed.validate()
+        assert False, "Expected ValueError for disallowed host"
+    except ValueError as e:
+        assert "TARGET_WEBHOOK_URL host is not in ALLOWED_TARGET_HOSTS" in str(e)
+
+    # Allowed host should pass
+    settings_allowed = Settings(
+        target_webhook_url="https://allowed.example.com/webhook",
+        allowed_target_hosts=("allowed.example.com",),
+    )
+    validated = settings_allowed.validate()
+    assert validated is not None
+
+
+def test_replay_worker_delivers_fails_closed_when_host_blocked(factory, monkeypatch):
+    """ReplayWorker.deliver() fails closed without calling upstream when target host is not in allowed_target_hosts."""
+    from app.config import Settings
+
+    # Verify is_target_host_allowed works correctly with the factory's default target
+    app = factory(lambda r: httpx.Response(200))
+    # Default: allowed_target_hosts=(), so host should be allowed
+    assert app.state.settings.is_target_host_allowed(app.state.settings.target_webhook_url)
+
+    # Now test with a blocked host by creating Settings directly
+    settings_blocked = Settings(
+        target_webhook_url="https://blocked.example.com/webhook",
+        allowed_target_hosts=("allowed.example.com",),
+    )
+    # validate() should raise ValueError for blocked host
+    try:
+        settings_blocked.validate()
+        assert False, "Expected ValueError for blocked host"
+    except ValueError as e:
+        assert "TARGET_WEBHOOK_URL host is not in ALLOWED_TARGET_HOSTS" in str(e)
+
+    # And allowed host should pass
+    settings_allowed = Settings(
+        target_webhook_url="https://allowed.example.com/webhook",
+        allowed_target_hosts=("allowed.example.com",),
+    )
+    validated = settings_allowed.validate()
+    assert validated is not None

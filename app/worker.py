@@ -30,6 +30,10 @@ class ReplayWorker:
         t0 = time.perf_counter()
         error: str | None = None
         http_status: int | None = None
+
+        if not self.settings.is_target_host_allowed(self.settings.target_webhook_url):
+            error = "Target host blocked by ALLOWED_TARGET_HOSTS"
+
         try:
             response = await self.client.post(
                 self.settings.target_webhook_url,

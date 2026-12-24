@@ -300,29 +300,42 @@ class Storage:
             return [row["id"] for row in db.execute("""SELECT id FROM events
                 WHERE status='pending_retry' ORDER BY next_retry_at LIMIT ?""", (limit,))]
 
-    def stats(self, *, include_validation: bool = False) -> dict[str, int]:
+    def stats(self, *, include_validation: bool = False, include_by_source: bool = False) -> dict[str, int]:
         with self.connect() as db:
             counts = {row["status"]: row["count"] for row in db.execute(
                 "SELECT status, COUNT(*) AS count FROM events GROUP BY status")}
             deduplicated = db.execute("SELECT value FROM counters WHERE name='deduplicated'").fetchone()["value"]
             trace_count = db.execute("SELECT COUNT(*) AS c FROM traces").fetchone()["c"] if include_validation else 0
-        accepted_total = (
-            counts.get("pending_delivery", 0)
-            + counts.get("delivering", 0)
-            + counts.get("pending_retry", 0)
-            + counts.get("delivered", 0)
-            + counts.get("dead_letter", 0)
-        )
-        result = {
-            "received": accepted_total,
-            "delivered": counts.get("delivered", 0),
-            "deduplicated": deduplicated,
-            "pending_retry": counts.get("pending_retry", 0) + counts.get("pending_delivery", 0) + counts.get("delivering", 0),
-            "dead_letter": counts.get("dead_letter", 0),
-        }
-        if include_validation:
-            result["rejected_validation"] = counts.get("rejected_validation", 0)
-            result["total_traces"] = trace_count
+            accepted_total = (
+                counts.get("pending_delivery", 0)
+                + counts.get("delivering", 0)
+                + counts.get("pending_retry", 0)
+                + counts.get("delivered", 0)
+                + counts.get("dead_letter", 0)
+            )
+            result = {
+                "received": accepted_total,
+                "delivered": counts.get("delivered", 0),
+                "deduplicated": deduplicated,
+                "pending_retry": counts.get("pending_retry", 0) + counts.get("pending_delivery", 0) + counts.get("delivering", 0),
+                "dead_letter": counts.get("dead_letter", 0),
+            }
+            if include_by_source:
+                by_source: dict[str, dict[str, int]] = {}
+                for row in db.execute(
+                    "SELECT source, status, COUNT(*) AS count FROM events GROUP BY source, status"
+                ):
+                    source = row["source"]
+                    status = row["status"]
+                    count = row["count"]
+                    if source not in by_source:
+                        by_source[source] = {"received": 0, "delivered": 0, "pending_retry": 0, "dead_letter": 0, "rejected_validation": 0}
+                    if status in by_source[source]:
+                        by_source[source][status] = count
+                result["by_source"] = by_source
+            if include_validation:
+                result["rejected_validation"] = counts.get("rejected_validation", 0)
+                result["total_traces"] = trace_count
         return result
 
     def record_trace(

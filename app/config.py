@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import json
 import os
+from urllib.parse import urlparse
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +63,16 @@ class Settings:
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     redis_url: str = ""  # Reserved for a future distributed queue adapter.
+    allowed_target_hosts: tuple[str, ...] = ()
+
+    def is_target_host_allowed(self, url: str) -> bool:
+        hostname = urlparse(url).hostname
+        if not hostname:
+            return False
+        normalized = hostname.lower()
+        if not self.allowed_target_hosts:
+            return True
+        return normalized in {h.lower() for h in self.allowed_target_hosts}
 
     def schema_for_source(self, source: str) -> dict[str, Any] | None:
         if self.source_schemas and source in self.source_schemas:
@@ -71,6 +82,8 @@ class Settings:
     def validate(self) -> "Settings":
         if not self.target_webhook_url.startswith(("http://", "https://")):
             raise ValueError("TARGET_WEBHOOK_URL must be an HTTP(S) URL")
+        if not self.is_target_host_allowed(self.target_webhook_url):
+            raise ValueError("TARGET_WEBHOOK_URL host is not in ALLOWED_TARGET_HOSTS")
         if self.max_retries < 0 or self.retry_base_seconds <= 0:
             raise ValueError("MAX_RETRIES must be nonnegative and RETRY_BASE_SECONDS positive")
         if self.retry_max_seconds <= 0 or self.worker_interval_seconds <= 0:
