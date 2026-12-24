@@ -328,10 +328,16 @@ class Storage:
                     source = row["source"]
                     status = row["status"]
                     count = row["count"]
-                    if source not in by_source:
-                        by_source[source] = {"received": 0, "delivered": 0, "pending_retry": 0, "dead_letter": 0, "rejected_validation": 0}
-                    if status in by_source[source]:
-                        by_source[source][status] = count
+                    bucket = by_source.setdefault(
+                        source,
+                        {"received": 0, "delivered": 0, "pending_retry": 0, "dead_letter": 0, "rejected_validation": 0},
+                    )
+                    if status in ("pending_delivery", "delivering", "pending_retry", "delivered", "dead_letter"):
+                        bucket["received"] += count
+                    if status in ("pending_delivery", "delivering", "pending_retry"):
+                        bucket["pending_retry"] += count
+                    elif status in ("delivered", "dead_letter", "rejected_validation"):
+                        bucket[status] += count
                 result["by_source"] = by_source
             if include_validation:
                 result["rejected_validation"] = counts.get("rejected_validation", 0)

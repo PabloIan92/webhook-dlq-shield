@@ -514,7 +514,10 @@ def test_stats_include_by_source_preserves_backward_compatible_keys(factory):
         assert stats_resp.status_code == 200
         stats_with_source = stats_resp.json()
         assert "by_source" in stats_with_source
-        # Verify each source has all 5 status keys
+        assert stats_with_source["by_source"]["source_a"]["received"] == 1
+        assert stats_with_source["by_source"]["source_a"]["delivered"] == 1
+        assert stats_with_source["by_source"]["source_b"]["received"] == 1
+        assert stats_with_source["by_source"]["source_b"]["delivered"] == 1
         for source, breakdown in stats_with_source["by_source"].items():
             assert set(breakdown.keys()) == {"received", "delivered", "pending_retry", "dead_letter", "rejected_validation"}
 
@@ -541,31 +544,39 @@ def test_settings_validate_rejects_disallowed_host_and_accepts_allowed():
     assert validated is not None
 
 
-def test_replay_worker_delivers_fails_closed_when_host_blocked(factory, monkeypatch):
-    """ReplayWorker.deliver() fails closed without calling upstream when target host is not in allowed_target_hosts."""
-    from app.config import Settings
+def test_replay_worker_delivers_fails_closed_when_host_blocked(tmp_path):
+    """ReplayWorker.deliver() fails closed without calling upstream when target host is blocked."""
+    import asyncio
+    from app.storage import Storage
+    from app.worker import ReplayWorker
 
-    # Verify is_target_host_allowed works correctly with the factory's default target
-    app = factory(lambda r: httpx.Response(200))
-    # Default: allowed_target_hosts=(), so host should be allowed
-    assert app.state.settings.is_target_host_allowed(app.state.settings.target_webhook_url)
+    upstream_calls = []
 
-    # Now test with a blocked host by creating Settings directly
-    settings_blocked = Settings(
+    def handler(request):
+        upstream_calls.append(request)
+        return httpx.Response(200)
+
+    settings = Settings(
         target_webhook_url="https://blocked.example.com/webhook",
+        database_path=str(tmp_path / "blocked.sqlite3"),
         allowed_target_hosts=("allowed.example.com",),
     )
-    # validate() should raise ValueError for blocked host
-    try:
-        settings_blocked.validate()
-        assert False, "Expected ValueError for blocked host"
-    except ValueError as e:
-        assert "TARGET_WEBHOOK_URL host is not in ALLOWED_TARGET_HOSTS" in str(e)
+    storage = Storage(settings.database_path)
+    event, inserted = storage.insert_event("stripe", "k-blocked-1", b'{"ok":true}', "application/json")
+    assert inserted
+    claimed = storage.claim(event["id"], settings.delivery_lease_seconds)
+    assert claimed is not None
 
-    # And allowed host should pass
-    settings_allowed = Settings(
-        target_webhook_url="https://allowed.example.com/webhook",
-        allowed_target_hosts=("allowed.example.com",),
-    )
-    validated = settings_allowed.validate()
-    assert validated is not None
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            worker = ReplayWorker(storage, settings, client)
+            return await worker.deliver(claimed, stage="replay")
+
+    status = asyncio.run(_run())
+    assert upstream_calls == [], "Upstream HTTP must NOT be called when host is blocked"
+    assert status == "pending_retry"
+    traces, total = storage.list_traces(event_id=event["id"])
+    assert total == 1
+    assert len(traces) == 1
+    assert traces[0]["status"] == "failed_delivery"
+    assert "ALLOWED_TARGET_HOSTS" in (traces[0]["error"] or "")

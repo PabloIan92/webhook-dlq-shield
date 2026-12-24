@@ -33,23 +33,23 @@ class ReplayWorker:
 
         if not self.settings.is_target_host_allowed(self.settings.target_webhook_url):
             error = "Target host blocked by ALLOWED_TARGET_HOSTS"
-
-        try:
-            response = await self.client.post(
-                self.settings.target_webhook_url,
-                content=event["payload"],
-                headers={
-                    "Content-Type": event["content_type"],
-                    "X-Webhook-Source": event["source"],
-                    "X-Webhook-Event-Id": event["id"],
-                    "X-Idempotency-Key": event["dedupe_key"],
-                },
-            )
-            http_status = response.status_code
-            if not 200 <= response.status_code < 300:
-                error = f"Target returned HTTP {response.status_code}"
-        except httpx.RequestError as exc:
-            error = sanitize_text(f"{type(exc).__name__}: {str(exc)[:300]}")
+        else:
+            try:
+                response = await self.client.post(
+                    self.settings.target_webhook_url,
+                    content=event["payload"],
+                    headers={
+                        "Content-Type": event["content_type"],
+                        "X-Webhook-Source": event["source"],
+                        "X-Webhook-Event-Id": event["id"],
+                        "X-Idempotency-Key": event["dedupe_key"],
+                    },
+                )
+                http_status = response.status_code
+                if not 200 <= response.status_code < 300:
+                    error = f"Target returned HTTP {response.status_code}"
+            except httpx.RequestError as exc:
+                error = sanitize_text(f"{type(exc).__name__}: {str(exc)[:300]}")
         latency_ms = (time.perf_counter() - t0) * 1000.0
         status = self.storage.complete(
             event["id"], event["attempts"], error=error,

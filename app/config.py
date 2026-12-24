@@ -129,4 +129,5 @@ def load_settings() -> Settings:
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", ""),
         telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", ""),
         redis_url=os.getenv("REDIS_URL", ""),
+        allowed_target_hosts=_parse_tuple(os.getenv("ALLOWED_TARGET_HOSTS")),
     ).validate()
