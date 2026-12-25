@@ -2,12 +2,14 @@
 
 Webhook DLQ Shield is an open-source FastAPI and SQLite WAL dead-letter queue gateway and replay API that prevents lost webhooks with HMAC-SHA256 verification and idempotent retries.
 
-**For lead-generation teams, agencies, and SaaS products seeking auditable bridges between event producers and revenue workflows.**
-Try Webhook DLQ Shield for free (MIT License, 6 API endpoints, 7 pytest tests), with transparent pricing: **Free Client-Side Webhook DLQ & Idempotency Reliability Lab** or **Production Blueprint ($99) / Done-For-You 72h VPS Install ($499)**.
-[Deploy Webhook DLQ Shield now](https://pablian.gumroad.com/l/dtczmd) | [GitHub Repository](https://github.com/PabloIan92/webhook-dlq-shield)
+**For backend engineers, agencies, and SaaS teams that need an auditable buffer between webhook producers (Stripe, GoHighLevel, Shopify, n8n) and downstream workflows.**
+
+- **Try free in 60 seconds (no signup, 100% browser-side):** [Interactive Webhook DLQ & Idempotency Lab](https://pabloian92.github.io/webhook-dlq-shield/?utm_source=github_readme&utm_medium=repo&utm_campaign=dlq_sprint14d)
+- **Self-host free (MIT License):** 8 API endpoints, 27 automated pytest tests, Docker Compose ready
+- **Need production rollout?** [Production Blueprint ($99) & 72h Done-For-You VPS Install ($499)](https://pablian.gumroad.com/l/dtczmd?utm_source=github_readme&utm_medium=repo&utm_campaign=dlq_sprint14d) | [Apify Live Endpoint Auditor MCP](https://apify.com/pabloian92/mcp-webhook-endpoint-auditor?utm_source=github_readme&utm_medium=repo&utm_campaign=dlq_sprint14d)
 
 ## Problem Statement
-Webhook delivery failures can result in lost leads and revenue. Webhook DLQ Shield ensures zero-loss lead and event reconciliation by receiving inbound webhooks, saving each unique event before delivery, and forwarding the original body to your automation or CRM endpoint.
+When a downstream CRM, n8n workflow, or API times out or returns `502`, unbuffered webhooks are dropped or retried blindly into duplicate records. Webhook DLQ Shield persists each inbound event to SQLite WAL before forwarding, detects duplicate deliveries and mutated-payload key reuse (`409 Conflict` via canonical JSON SHA-256), enforces fail-closed `ALLOWED_TARGET_HOSTS` SSRF checks, and replays failed deliveries with exponential backoff.
 
 ## Quickstart
 Get started in under 60 seconds with Docker:
@@ -16,7 +18,7 @@ git clone https://github.com/PabloIan92/webhook-dlq-shield.git && cd webhook-dlq
 cp .env.example .env
 docker compose up --build
 ```
-The API listens on port `8000`; interactive API documentation is at `/docs`. Run the automated test suite (`7 tests`) with `pytest -q`.
+The API listens on port `8000`; interactive API documentation is at `/docs`. Run the automated test suite (`27 tests`) with `pytest -q`.
 
 ## Input / Output Schema
 
@@ -65,7 +67,7 @@ A: Webhook DLQ Shield saves each unique event before delivery and forwards the o
 Q: How do I verify the integrity of my events?
 A: Webhook DLQ Shield uses HMAC-SHA256 signatures to verify the integrity of your events. You can set `WEBHOOK_SECRET` to enable signature verification.
 Q: How do I get started with Webhook DLQ Shield?
-A: Try the Free Client-Side Webhook DLQ & Idempotency Reliability Lab, or deploy the Production Blueprint ($99) / Done-For-You 72h VPS Install ($499) on Gumroad.
+A: Start with the [Free Client-Side Webhook DLQ & Idempotency Lab](https://pabloian92.github.io/webhook-dlq-shield/?utm_source=github_readme&utm_medium=repo&utm_campaign=dlq_sprint14d), run the open-source FastAPI service via Docker, or get the [Production Blueprint ($99) / 72h Done-For-You VPS Install ($499)](https://pablian.gumroad.com/l/dtczmd?utm_source=github_readme&utm_medium=repo&utm_campaign=dlq_sprint14d) on Gumroad.
 
 ## Architecture
 ```mermaid
@@ -83,13 +85,13 @@ flowchart LR
 ## API
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/webhooks/{source}` | Validate, persist, and forward a webhook. Returns `202 {"status":"accepted","event_id":"..."}` for a new event, `200 {"status":"duplicate_ignored","event_id":"..."}` for a duplicate (`Idempotency-Key` / `X-Idempotency-Key` or SHA-256 of `source + payload`), or `413`/`415`/`422` (`rejected_validation` in DLQ) before forwarding if validation fails. |
+| `POST` | `/webhooks/{source}` | Validate, persist, and forward a webhook. Returns `202 {"status":"accepted","event_id":"..."}` for a new event, `200 {"status":"duplicate_ignored","event_id":"..."}` for an identical duplicate (`Idempotency-Key` / `X-Idempotency-Key` or canonical JSON SHA-256), `409 Conflict` if the same idempotency key is reused with a mutated payload, or `413`/`415`/`422` (`rejected_validation` in DLQ) before forwarding if validation fails. |
 | `GET` | `/dlq?limit=100&offset=0&status=...` | List events in `pending_retry`, `dead_letter`, or `rejected_validation`, with `idempotency_key`, `failure_category`, `validation_errors`, attempts, and last error. |
-| `POST` | `/dlq/replay?limit=100` | Immediately replay up to `limit` pending retry events (`rejected_validation` events are never auto-forwarded). |
+| `POST` | `/dlq/replay?limit=100` | Immediately replay up to `limit` pending retry events (`rejected_validation` events are never auto-forwarded; destination hosts checked fail-closed against `ALLOWED_TARGET_HOSTS`). |
 | `POST` | `/dlq/{event_id}/replay` | Idempotently replay one failed event (returns `already_delivered` without duplicate upstream calls if already delivered; re-validates `rejected_validation` events before forwarding). |
-| `GET` | `/traces?limit=100&offset=0` | Read-only LangSmith-style structured traces (`trace_id`, `idempotency_key`, `source`, `status`, `validation_errors`, `latency_ms`, `attempt`, `http_status`, `created_at`) with sensitive headers redacted. |
+| `GET` | `/traces?limit=100&offset=0` | Read-only structured traces (`trace_id`, `idempotency_key`, `source`, `status`, `validation_errors`, `latency_ms`, `attempt`, `http_status`, `created_at`) with sensitive headers redacted. |
 | `GET` | `/dlq/{event_id}/traces` | List chronological execution and validation traces for a specific event. |
-| `GET` | `/stats` | Return `received`, `delivered`, `deduplicated`, `pending_retry`, and `dead_letter` (pass `?include_validation=true` for `rejected_validation` and `total_traces`). |
+| `GET` | `/stats` | Return `received`, `delivered`, `deduplicated`, `pending_retry`, and `dead_letter` (supports `?include_validation=true` and `?include_by_source=true`). |
 | `GET` | `/health` | Check API and SQLite availability. |
 
 Example intake:
@@ -98,3 +100,4 @@ curl -X POST http://localhost:8000/webhooks/forms \
   -H 'Content-Type: application/json' \
   -H 'X-Idempotency-Key: lead-123' \
   -d '{"lead_id":"lead-123"}'
+```
