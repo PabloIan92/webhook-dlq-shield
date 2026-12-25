@@ -353,14 +353,16 @@ class Storage:
                 result["total_traces"] = trace_count
             if include_reconciliation:
                 accounted = result["delivered"] + result["pending_retry"] + result["dead_letter"]
+                unmatched_delta = accepted_total - accounted
                 result["reconciliation"] = {
                     "received": accepted_total,
                     "accounted": accounted,
+                    "unmatched_delta": unmatched_delta,
                     "delivered": result["delivered"],
                     "pending_retry": result["pending_retry"],
                     "dead_letter": result["dead_letter"],
                     "rejected_validation": counts.get("rejected_validation", 0),
-                    "balanced": accounted == accepted_total,
+                    "balanced": unmatched_delta == 0,
                 }
         return result
 

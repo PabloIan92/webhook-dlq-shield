@@ -156,15 +156,15 @@ def canonicalize_json_jcs(
     raise TypeError(f"Unsupported type for canonical JSON: {type(value).__name__}")
 
 
-def compute_canonical_payload_hash(
+def compute_canonical_payload_hash_with_ignored(
     payload: bytes,
     *,
     ignore_fields: tuple[str, ...] = (),
-) -> str:
-    """Compute an RFC 8785 (JCS)-aligned SHA-256 hash for idempotency comparison.
+) -> tuple[str, tuple[str, ...]]:
+    """Compute an RFC 8785 (JCS)-aligned SHA-256 hash and return (hex_digest, stripped_field_names).
 
-    Strips a leading UTF-8 BOM before decoding. Rejects NaN/Infinity in JSON.
-    Logs any fields stripped via `ignore_fields` so normalization is auditable.
+    Pure function: performs no I/O or logging so a logger failure can never fail intake/retry.
+    Strips a leading UTF-8 BOM before decoding and rejects NaN/Infinity in JSON.
     Falls back to hashing the BOM-stripped raw bytes if payload is not valid JSON.
     """
     raw = payload[3:] if payload.startswith(b"\xef\xbb\xbf") else payload
@@ -177,11 +177,19 @@ def compute_canonical_payload_hash(
             ignore_fields=frozenset(ignore_fields),
             ignored_seen=ignored_seen,
         )
-        if ignored_seen:
-            logger.info("idempotency_ignored_fields_stripped fields=%s", ",".join(sorted(ignored_seen)))
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest(), tuple(sorted(ignored_seen))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
-        return hashlib.sha256(raw).hexdigest()
+        return hashlib.sha256(raw).hexdigest(), ()
+
+
+def compute_canonical_payload_hash(
+    payload: bytes,
+    *,
+    ignore_fields: tuple[str, ...] = (),
+) -> str:
+    """Compute an RFC 8785 (JCS)-aligned SHA-256 hash for idempotency comparison."""
+    digest, _ = compute_canonical_payload_hash_with_ignored(payload, ignore_fields=ignore_fields)
+    return digest
 
 
 def compute_idempotency_key(

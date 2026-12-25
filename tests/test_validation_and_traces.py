@@ -759,56 +759,97 @@ def test_stats_reconciliation_invariant_balanced(factory):
         assert rec["pending_retry"] == 1
         assert rec["dead_letter"] == 0
         assert rec["accounted"] == 2
+        assert rec["unmatched_delta"] == 0
         assert rec["balanced"] is True
 
 
-def test_ignored_fields_emit_audit_log(caplog):
-    """Stripping IDEMPOTENCY_IGNORE_FIELDS emits an auditable log line rather than failing silently."""
+def test_ignored_fields_emit_audit_log_with_key_and_without_values(factory, caplog):
+    """Stripping IDEMPOTENCY_IGNORE_FIELDS logs field names + idempotency key (never values) outside hash path."""
     import logging
-    from app.validation import compute_canonical_payload_hash
 
-    with caplog.at_level(logging.INFO, logger="app.validation"):
-        h = compute_canonical_payload_hash(
-            b'{"lead_id":"1","attempt":2,"sent_at":"2026-12-25T00:00:00Z"}',
-            ignore_fields=("attempt", "sent_at"),
+    app = factory(lambda req: httpx.Response(200), idempotency_ignore_fields=("attempt", "sent_at"))
+    with TestClient(app) as client:
+        r1 = client.post(
+            "/webhooks/crm",
+            content=b'{"lead_id":"L1","attempt":1,"sent_at":"secret-ts-1"}',
+            headers={"Idempotency-Key": "audit-key-7"},
         )
-    assert len(h) == 64
-    assert any("idempotency_ignored_fields_stripped fields=attempt,sent_at" in r.message for r in caplog.records)
+        assert r1.status_code == 202
+        with caplog.at_level(logging.INFO, logger="app.main"):
+            r2 = client.post(
+                "/webhooks/crm",
+                content=b'{"lead_id":"L1","attempt":2,"sent_at":"secret-ts-2"}',
+                headers={"Idempotency-Key": "audit-key-7"},
+            )
+        assert r2.status_code == 200
+    matched = [r.message for r in caplog.records if "idempotency_ignored_fields_stripped" in r.message]
+    assert matched, "Expected audit log line for stripped volatile fields"
+    assert "idempotency_key=audit-key-7" in matched[0]
+    assert "fields=attempt,sent_at" in matched[0]
+    assert "secret-ts" not in matched[0]
 
 
-def test_dns_pinning_blocks_private_and_loopback_ips(tmp_path, monkeypatch):
-    """BLOCK_PRIVATE_TARGET_IPS=true rejects hosts resolving to loopback or cloud metadata IPs before connecting."""
+def test_ignored_fields_logging_failure_never_breaks_retry(factory, monkeypatch):
+    """A broken logger must never turn a normal duplicate retry into HTTP 500."""
+    import app.main as main_mod
+
+    def boom(*args, **kwargs):
+        raise OSError("disk full")
+
+    app = factory(lambda req: httpx.Response(200), idempotency_ignore_fields=("attempt",))
+    with TestClient(app) as client:
+        r1 = client.post(
+            "/webhooks/crm",
+            content=b'{"lead_id":"L1","attempt":1}',
+            headers={"Idempotency-Key": "audit-key-err"},
+        )
+        assert r1.status_code == 202
+        monkeypatch.setattr(main_mod.logger, "info", boom)
+        r2 = client.post(
+            "/webhooks/crm",
+            content=b'{"lead_id":"L1","attempt":2}',
+            headers={"Idempotency-Key": "audit-key-err"},
+        )
+        assert r2.status_code == 200
+        assert r2.json()["status"] == "duplicate_ignored"
+
+
+def test_dns_pinning_blocks_loopback_cgnat_metadata_and_ula_ips(tmp_path, monkeypatch):
+    """BLOCK_PRIVATE_TARGET_IPS=true rejects 127.0.0.1, 100.64.0.1 (CGNAT), 0.0.0.1, 169.254.169.254, and fc00::1."""
     import asyncio
     import socket
     from app.storage import Storage
     from app.worker import ReplayWorker
 
-    upstream_calls = []
+    for bad_ip in ("127.0.0.1", "100.64.0.1", "0.0.0.1", "169.254.169.254", "fc00::1"):
+        upstream_calls = []
+        family = socket.AF_INET6 if ":" in bad_ip else socket.AF_INET
 
-    def fake_getaddrinfo(host, port, **kwargs):
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
+        def fake_getaddrinfo(host, port, _ip=bad_ip, _fam=family, **kwargs):
+            sockaddr = (_ip, port, 0, 0) if _fam == socket.AF_INET6 else (_ip, port)
+            return [(_fam, socket.SOCK_STREAM, 6, "", sockaddr)]
 
-    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
-    settings = Settings(
-        target_webhook_url="https://rebind.example.com/hook",
-        database_path=str(tmp_path / "rebind.sqlite3"),
-        allowed_target_hosts=("rebind.example.com",),
-        block_private_target_ips=True,
-    )
-    storage = Storage(settings.database_path)
-    ev, _ = storage.insert_event("stripe", "k-rebind", b'{"ok":true}', "application/json")
-    claimed = storage.claim(ev["id"], 30.0)
+        monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+        settings = Settings(
+            target_webhook_url="https://rebind.example.com/hook",
+            database_path=str(tmp_path / f"rebind_{bad_ip.replace(':', '_')}.sqlite3"),
+            allowed_target_hosts=("rebind.example.com",),
+            block_private_target_ips=True,
+        )
+        storage = Storage(settings.database_path)
+        ev, _ = storage.insert_event("stripe", f"k-{bad_ip}", b'{"ok":true}', "application/json")
+        claimed = storage.claim(ev["id"], 30.0)
 
-    async def _run():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: upstream_calls.append(req) or httpx.Response(200))) as client:
-            worker = ReplayWorker(storage, settings, client)
-            return await worker.deliver(claimed, stage="replay")
+        async def _run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: upstream_calls.append(req) or httpx.Response(200))) as client:
+                worker = ReplayWorker(storage, settings, client)
+                return await worker.deliver(claimed, stage="replay")
 
-    status = asyncio.run(_run())
-    assert upstream_calls == [], "Upstream must NOT be called when DNS resolves to private/metadata IP"
-    assert status == "pending_retry"
-    traces, _ = storage.list_traces(event_id=ev["id"])
-    assert "disallowed private/internal IP" in (traces[0]["error"] or "")
+        status = asyncio.run(_run())
+        assert upstream_calls == [], f"Upstream must NOT be called for {bad_ip}"
+        assert status == "pending_retry"
+        traces, _ = storage.list_traces(event_id=ev["id"])
+        assert "disallowed private/internal IP" in (traces[0]["error"] or "")
 
 
 def test_dns_pinning_connects_to_ip_preserving_host_and_sni(tmp_path, monkeypatch):

@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import json
+import logging
 import re
 import time
 
@@ -15,13 +16,15 @@ import httpx
 from app.config import Settings, load_settings
 from app.storage import Storage, VALID_EVENT_STATUSES
 from app.validation import (
-    compute_canonical_payload_hash,
+    compute_canonical_payload_hash_with_ignored,
     compute_idempotency_key,
     resolve_idempotency_headers,
     sanitize_headers,
     validate_webhook_payload,
 )
 from app.worker import ReplayWorker
+
+logger = logging.getLogger(__name__)
 
 
 def create_app(settings: Settings | None = None,
@@ -188,12 +191,22 @@ def create_app(settings: Settings | None = None,
             source, dedupe_key, payload, content_type,
         )
         if not inserted:
-            existing_payload_hash = compute_canonical_payload_hash(
+            existing_payload_hash, existing_ignored = compute_canonical_payload_hash_with_ignored(
                 bytes(event["payload"]), ignore_fields=settings.idempotency_ignore_fields
             )
-            new_payload_hash = compute_canonical_payload_hash(
+            new_payload_hash, new_ignored = compute_canonical_payload_hash_with_ignored(
                 payload, ignore_fields=settings.idempotency_ignore_fields
             )
+            stripped_fields = tuple(sorted(set(existing_ignored) | set(new_ignored)))
+            if stripped_fields:
+                try:
+                    logger.info(
+                        "idempotency_ignored_fields_stripped idempotency_key=%s fields=%s",
+                        dedupe_key,
+                        ",".join(stripped_fields),
+                    )
+                except Exception:
+                    pass
             if existing_payload_hash != new_payload_hash:
                 # Idempotency key reused with a different payload
                 trace = storage.record_trace(
