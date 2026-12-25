@@ -15,7 +15,11 @@ async def alert_dead_letter(client: httpx.AsyncClient, settings: Settings,
                f"reached dead_letter after {event['attempts']} attempts.")
     if settings.alert_webhook_url:
         try:
-            response = await client.post(settings.alert_webhook_url, json={"text": message})
+            response = await client.post(
+                settings.alert_webhook_url,
+                json={"text": message},
+                follow_redirects=False,
+            )
             response.raise_for_status()
         except httpx.HTTPError:
             logger.error("Alert webhook failed for event %s", event["id"])
@@ -24,6 +28,7 @@ async def alert_dead_letter(client: httpx.AsyncClient, settings: Settings,
             response = await client.post(
                 f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage",
                 json={"chat_id": settings.telegram_chat_id, "text": message},
+                follow_redirects=False,
             )
             response.raise_for_status()
         except httpx.HTTPError:

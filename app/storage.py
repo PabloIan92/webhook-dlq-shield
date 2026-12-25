@@ -143,8 +143,8 @@ class Storage:
         if not raw:
             return default
         try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
+            return json.loads(raw, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        except (json.JSONDecodeError, ValueError):
             return default
 
     def insert_event(self, source: str, dedupe_key: str, payload: bytes,
