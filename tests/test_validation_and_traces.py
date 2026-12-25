@@ -1,3 +1,4 @@
+import time
 from datetime import datetime
 import json
 import sqlite3
@@ -707,3 +708,55 @@ def test_replay_worker_does_not_follow_302_redirects(tmp_path):
     status = asyncio.run(_run())
     assert status == "pending_retry"
     assert seen_urls == ["https://allowed.example.com/webhook"]
+
+
+def test_backoff_jitter_bounds_and_anti_thundering_herd(tmp_path):
+    """Exponential backoff with jitter spreads retry timestamps within bounded +/- jitter_ratio."""
+    from app.storage import Storage
+
+    storage = Storage(str(tmp_path / "jitter.sqlite3"))
+    delays = []
+    for i in range(12):
+        ev, _ = storage.insert_event("stripe", f"j-{i}", b'{"ok":true}', "application/json")
+        claimed = storage.claim(ev["id"], 30.0)
+        before = time.time()
+        st = storage.complete(
+            claimed["id"], claimed["attempts"], error="503",
+            max_retries=5, base_seconds=10.0, cap_seconds=60.0, jitter_ratio=0.2,
+        )
+        assert st == "pending_retry"
+        row = storage.get_event(ev["id"])
+        delay = row["next_retry_at"] - before
+        assert 7.8 <= delay <= 12.2
+        delays.append(round(delay, 4))
+    assert len(set(delays)) > 1, "Jitter must spread retries instead of scheduling all at identical timestamp"
+
+
+def test_settings_rejects_invalid_retry_jitter_ratio():
+    for bad_ratio in (-0.1, 1.5):
+        cfg = Settings(target_webhook_url="https://target.example/hook", retry_jitter_ratio=bad_ratio)
+        try:
+            cfg.validate()
+            assert False, f"Expected ValueError for retry_jitter_ratio={bad_ratio}"
+        except ValueError as exc:
+            assert "RETRY_JITTER_RATIO" in str(exc)
+
+
+def test_stats_reconciliation_invariant_balanced(factory):
+    """GET /stats?include_reconciliation=true proves received == delivered + pending_retry + dead_letter."""
+    responses = [200, 503]
+    app = factory(lambda req: httpx.Response(responses.pop(0)))
+    with TestClient(app) as client:
+        client.post("/webhooks/stripe", content=b'{"id":"1"}', headers={"Idempotency-Key": "rec-1"})
+        client.post("/webhooks/stripe", content=b'{"id":"2"}', headers={"Idempotency-Key": "rec-2"})
+
+        base = client.get("/stats").json()
+        assert set(base.keys()) == {"received", "delivered", "deduplicated", "pending_retry", "dead_letter"}
+
+        rec = client.get("/stats?include_reconciliation=true").json()["reconciliation"]
+        assert rec["received"] == 2
+        assert rec["delivered"] == 1
+        assert rec["pending_retry"] == 1
+        assert rec["dead_letter"] == 0
+        assert rec["accounted"] == 2
+        assert rec["balanced"] is True

@@ -390,9 +390,14 @@ def create_app(settings: Settings | None = None,
     @app.get("/stats")
     def stats(x_admin_api_key: str | None = Header(default=None),
               include_validation: bool = Query(default=False),
-              include_by_source: bool = Query(default=False)):
+              include_by_source: bool = Query(default=False),
+              include_reconciliation: bool = Query(default=False)):
         require_admin(x_admin_api_key)
-        return storage.stats(include_validation=include_validation, include_by_source=include_by_source)
+        return storage.stats(
+            include_validation=include_validation,
+            include_by_source=include_by_source,
+            include_reconciliation=include_reconciliation,
+        )
 
     @app.get("/health")
     def health():

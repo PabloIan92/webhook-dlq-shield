@@ -46,6 +46,7 @@ class Settings:
     max_retries: int = 5
     retry_base_seconds: float = 5.0
     retry_max_seconds: float = 3600.0
+    retry_jitter_ratio: float = 0.2
     worker_interval_seconds: float = 2.0
     delivery_timeout_seconds: float = 10.0
     delivery_lease_seconds: float = 30.0
@@ -87,6 +88,8 @@ class Settings:
             raise ValueError("TARGET_WEBHOOK_URL host is not in ALLOWED_TARGET_HOSTS")
         if self.max_retries < 0 or self.retry_base_seconds <= 0:
             raise ValueError("MAX_RETRIES must be nonnegative and RETRY_BASE_SECONDS positive")
+        if not (0.0 <= self.retry_jitter_ratio <= 1.0):
+            raise ValueError("RETRY_JITTER_RATIO must be between 0.0 and 1.0")
         if self.retry_max_seconds <= 0 or self.worker_interval_seconds <= 0:
             raise ValueError("Retry cap and worker interval must be positive")
         if self.delivery_timeout_seconds <= 0 or self.delivery_lease_seconds <= self.delivery_timeout_seconds:
@@ -113,6 +116,7 @@ def load_settings() -> Settings:
         max_retries=int(os.getenv("MAX_RETRIES", "5")),
         retry_base_seconds=float(os.getenv("RETRY_BASE_SECONDS", "5")),
         retry_max_seconds=float(os.getenv("RETRY_MAX_SECONDS", "3600")),
+        retry_jitter_ratio=float(os.getenv("RETRY_JITTER_RATIO", "0.2")),
         worker_interval_seconds=float(os.getenv("WORKER_INTERVAL_SECONDS", "2")),
         delivery_timeout_seconds=float(os.getenv("DELIVERY_TIMEOUT_SECONDS", "10")),
         delivery_lease_seconds=float(os.getenv("DELIVERY_LEASE_SECONDS", "30")),

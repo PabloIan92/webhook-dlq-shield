@@ -57,6 +57,7 @@ class ReplayWorker:
             max_retries=self.settings.max_retries,
             base_seconds=self.settings.retry_base_seconds,
             cap_seconds=self.settings.retry_max_seconds,
+            jitter_ratio=self.settings.retry_jitter_ratio,
         )
         if status is not None:
             if error is None:

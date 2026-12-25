@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import random
 import sqlite3
 import time
 from typing import Any, Iterator
@@ -251,7 +252,8 @@ class Storage:
             return event
 
     def complete(self, event_id: str, attempts: int, *, error: str | None,
-                 max_retries: int, base_seconds: float, cap_seconds: float) -> str | None:
+                 max_retries: int, base_seconds: float, cap_seconds: float,
+                 jitter_ratio: float = 0.0) -> str | None:
         now = time.time()
         if error is None:
             status, retry_at = "delivered", None
@@ -259,7 +261,13 @@ class Storage:
             status, retry_at = "dead_letter", None
         else:
             status = "pending_retry"
-            retry_at = now + min(cap_seconds, base_seconds * (2 ** min(attempts - 1, 30)))
+            base_delay = min(cap_seconds, base_seconds * (2 ** min(attempts - 1, 30)))
+            if jitter_ratio > 0.0:
+                factor = 1.0 + random.uniform(-jitter_ratio, jitter_ratio)
+                delay = max(0.05, min(cap_seconds, base_delay * factor))
+            else:
+                delay = base_delay
+            retry_at = now + delay
         with self.connect() as db:
             changed = db.execute("""UPDATE events SET status=?, next_retry_at=?,
                 lease_until=NULL, last_error=?, updated_at=?
@@ -300,7 +308,8 @@ class Storage:
             return [row["id"] for row in db.execute("""SELECT id FROM events
                 WHERE status='pending_retry' ORDER BY next_retry_at LIMIT ?""", (limit,))]
 
-    def stats(self, *, include_validation: bool = False, include_by_source: bool = False) -> dict[str, int]:
+    def stats(self, *, include_validation: bool = False, include_by_source: bool = False,
+              include_reconciliation: bool = False) -> dict[str, Any]:
         with self.connect() as db:
             counts = {row["status"]: row["count"] for row in db.execute(
                 "SELECT status, COUNT(*) AS count FROM events GROUP BY status")}
@@ -342,6 +351,17 @@ class Storage:
             if include_validation:
                 result["rejected_validation"] = counts.get("rejected_validation", 0)
                 result["total_traces"] = trace_count
+            if include_reconciliation:
+                accounted = result["delivered"] + result["pending_retry"] + result["dead_letter"]
+                result["reconciliation"] = {
+                    "received": accepted_total,
+                    "accounted": accounted,
+                    "delivered": result["delivered"],
+                    "pending_retry": result["pending_retry"],
+                    "dead_letter": result["dead_letter"],
+                    "rejected_validation": counts.get("rejected_validation", 0),
+                    "balanced": accounted == accepted_total,
+                }
         return result
 
     def record_trace(
