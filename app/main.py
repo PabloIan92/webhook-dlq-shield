@@ -406,10 +406,17 @@ def create_app(settings: Settings | None = None,
               include_by_source: bool = Query(default=False),
               include_reconciliation: bool = Query(default=False)):
         require_admin(x_admin_api_key)
-        return storage.stats(
+        data = storage.stats(
             include_validation=include_validation,
             include_by_source=include_by_source,
-            include_reconciliation=include_reconciliation,
+            include_reconciliation=True,
+        )
+        unmatched_delta = data["reconciliation"]["unmatched_delta"]
+        if not include_reconciliation:
+            data.pop("reconciliation", None)
+        return JSONResponse(
+            content=data,
+            headers={"X-Reconciliation-Unmatched-Delta": str(unmatched_delta)},
         )
 
     @app.get("/health")

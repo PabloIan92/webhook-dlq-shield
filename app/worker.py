@@ -17,10 +17,12 @@ from app.validation import sanitize_text
 logger = logging.getLogger(__name__)
 
 
-_EXPLICIT_DISALLOWED_NETWORKS = (
-    ipaddress.ip_network("0.0.0.0/8"),
-    ipaddress.ip_network("100.64.0.0/10"),  # CGNAT / RFC 6598
-    ipaddress.ip_network("fc00::/7"),       # IPv6 Unique Local (ULA)
+EXPLICIT_DISALLOWED_NETWORKS = (
+    ipaddress.ip_network("0.0.0.0/8"),       # RFC 1122 "this network"
+    ipaddress.ip_network("100.64.0.0/10"),   # RFC 6598 CGNAT
+    ipaddress.ip_network("192.0.0.0/24"),    # RFC 6890 IETF protocol assignments
+    ipaddress.ip_network("198.18.0.0/15"),   # RFC 2544 benchmarking
+    ipaddress.ip_network("fc00::/7"),        # RFC 4193 IPv6 Unique Local (ULA)
 )
 
 
@@ -28,7 +30,7 @@ def _is_disallowed_ip(ip_str: str) -> bool:
     addr = ipaddress.ip_address(ip_str)
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
-    if any(addr in net for net in _EXPLICIT_DISALLOWED_NETWORKS):
+    if any(addr in net for net in EXPLICIT_DISALLOWED_NETWORKS):
         return True
     return (
         addr.is_private

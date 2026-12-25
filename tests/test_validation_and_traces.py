@@ -743,17 +743,21 @@ def test_settings_rejects_invalid_retry_jitter_ratio():
 
 
 def test_stats_reconciliation_invariant_balanced(factory):
-    """GET /stats?include_reconciliation=true proves received == delivered + pending_retry + dead_letter."""
+    """GET /stats runs in one WAL snapshot, emits X-Reconciliation-Unmatched-Delta header, and proves balance."""
     responses = [200, 503]
     app = factory(lambda req: httpx.Response(responses.pop(0)))
     with TestClient(app) as client:
         client.post("/webhooks/stripe", content=b'{"id":"1"}', headers={"Idempotency-Key": "rec-1"})
         client.post("/webhooks/stripe", content=b'{"id":"2"}', headers={"Idempotency-Key": "rec-2"})
 
-        base = client.get("/stats").json()
+        base_resp = client.get("/stats")
+        assert base_resp.headers["x-reconciliation-unmatched-delta"] == "0"
+        base = base_resp.json()
         assert set(base.keys()) == {"received", "delivered", "deduplicated", "pending_retry", "dead_letter"}
 
-        rec = client.get("/stats?include_reconciliation=true").json()["reconciliation"]
+        rec_resp = client.get("/stats?include_reconciliation=true")
+        assert rec_resp.headers["x-reconciliation-unmatched-delta"] == "0"
+        rec = rec_resp.json()["reconciliation"]
         assert rec["received"] == 2
         assert rec["delivered"] == 1
         assert rec["pending_retry"] == 1
@@ -764,29 +768,35 @@ def test_stats_reconciliation_invariant_balanced(factory):
 
 
 def test_ignored_fields_emit_audit_log_with_key_and_without_values(factory, caplog):
-    """Stripping IDEMPOTENCY_IGNORE_FIELDS logs field names + idempotency key (never values) outside hash path."""
+    """Stripping IDEMPOTENCY_IGNORE_FIELDS logs field names + idempotency key and never leaks sentinel values anywhere."""
     import logging
 
+    sentinel_1 = "SENTINEL_VAL_998123_A"
+    sentinel_2 = "SENTINEL_VAL_998123_B"
     app = factory(lambda req: httpx.Response(200), idempotency_ignore_fields=("attempt", "sent_at"))
     with TestClient(app) as client:
         r1 = client.post(
             "/webhooks/crm",
-            content=b'{"lead_id":"L1","attempt":1,"sent_at":"secret-ts-1"}',
+            content=f'{{"lead_id":"L1","attempt":1,"sent_at":"{sentinel_1}"}}'.encode(),
             headers={"Idempotency-Key": "audit-key-7"},
         )
         assert r1.status_code == 202
         with caplog.at_level(logging.INFO, logger="app.main"):
             r2 = client.post(
                 "/webhooks/crm",
-                content=b'{"lead_id":"L1","attempt":2,"sent_at":"secret-ts-2"}',
+                content=f'{{"lead_id":"L1","attempt":2,"sent_at":"{sentinel_2}"}}'.encode(),
                 headers={"Idempotency-Key": "audit-key-7"},
             )
         assert r2.status_code == 200
-    matched = [r.message for r in caplog.records if "idempotency_ignored_fields_stripped" in r.message]
+    matched = [r for r in caplog.records if "idempotency_ignored_fields_stripped" in r.getMessage()]
     assert matched, "Expected audit log line for stripped volatile fields"
-    assert "idempotency_key=audit-key-7" in matched[0]
-    assert "fields=attempt,sent_at" in matched[0]
-    assert "secret-ts" not in matched[0]
+    msg = matched[0].getMessage()
+    assert "idempotency_key=audit-key-7" in msg
+    assert "fields=attempt,sent_at" in msg
+    assert sentinel_1 not in caplog.text and sentinel_2 not in caplog.text
+    for rec in caplog.records:
+        raw_blob = f"{rec.getMessage()} {rec.args!r}"
+        assert sentinel_1 not in raw_blob and sentinel_2 not in raw_blob
 
 
 def test_ignored_fields_logging_failure_never_breaks_retry(factory, monkeypatch):
@@ -814,14 +824,19 @@ def test_ignored_fields_logging_failure_never_breaks_retry(factory, monkeypatch)
         assert r2.json()["status"] == "duplicate_ignored"
 
 
-def test_dns_pinning_blocks_loopback_cgnat_metadata_and_ula_ips(tmp_path, monkeypatch):
-    """BLOCK_PRIVATE_TARGET_IPS=true rejects 127.0.0.1, 100.64.0.1 (CGNAT), 0.0.0.1, 169.254.169.254, and fc00::1."""
+def test_dns_pinning_blocks_every_explicit_cidr_and_ipv4_mapped_v6(tmp_path, monkeypatch):
+    """Data-driven CI check: every EXPLICIT_DISALLOWED_NETWORKS CIDR + loopback/metadata/IPv4-mapped IPv6 is rejected."""
     import asyncio
     import socket
     from app.storage import Storage
-    from app.worker import ReplayWorker
+    from app.worker import EXPLICIT_DISALLOWED_NETWORKS, ReplayWorker
 
-    for bad_ip in ("127.0.0.1", "100.64.0.1", "0.0.0.1", "169.254.169.254", "fc00::1"):
+    cidr_samples = [str(next(net.hosts())) for net in EXPLICIT_DISALLOWED_NETWORKS]
+    extra_samples = ["127.0.0.1", "169.254.169.254", "::ffff:127.0.0.1", "::ffff:10.0.0.1"]
+    all_bad_ips = cidr_samples + extra_samples
+    assert len(cidr_samples) == len(EXPLICIT_DISALLOWED_NETWORKS)
+
+    for idx, bad_ip in enumerate(all_bad_ips):
         upstream_calls = []
         family = socket.AF_INET6 if ":" in bad_ip else socket.AF_INET
 
@@ -832,12 +847,12 @@ def test_dns_pinning_blocks_loopback_cgnat_metadata_and_ula_ips(tmp_path, monkey
         monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
         settings = Settings(
             target_webhook_url="https://rebind.example.com/hook",
-            database_path=str(tmp_path / f"rebind_{bad_ip.replace(':', '_')}.sqlite3"),
+            database_path=str(tmp_path / f"rebind_{idx}.sqlite3"),
             allowed_target_hosts=("rebind.example.com",),
             block_private_target_ips=True,
         )
         storage = Storage(settings.database_path)
-        ev, _ = storage.insert_event("stripe", f"k-{bad_ip}", b'{"ok":true}', "application/json")
+        ev, _ = storage.insert_event("stripe", f"k-{idx}", b'{"ok":true}', "application/json")
         claimed = storage.claim(ev["id"], 30.0)
 
         async def _run():
@@ -850,6 +865,44 @@ def test_dns_pinning_blocks_loopback_cgnat_metadata_and_ula_ips(tmp_path, monkey
         assert status == "pending_retry"
         traces, _ = storage.list_traces(event_id=ev["id"])
         assert "disallowed private/internal IP" in (traces[0]["error"] or "")
+
+
+def test_dns_pinning_filters_every_getaddrinfo_address_not_just_first(tmp_path, monkeypatch):
+    """If getaddrinfo returns a public IP first and an IPv4-mapped loopback second, fail closed with zero upstream calls."""
+    import asyncio
+    import socket
+    from app.storage import Storage
+    from app.worker import ReplayWorker
+
+    upstream_calls = []
+
+    def fake_getaddrinfo(host, port, **kwargs):
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:127.0.0.1", port, 0, 0)),
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    settings = Settings(
+        target_webhook_url="https://mixed.example.com/hook",
+        database_path=str(tmp_path / "mixed.sqlite3"),
+        allowed_target_hosts=("mixed.example.com",),
+        block_private_target_ips=True,
+    )
+    storage = Storage(settings.database_path)
+    ev, _ = storage.insert_event("stripe", "k-mixed", b'{"ok":true}', "application/json")
+    claimed = storage.claim(ev["id"], 30.0)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: upstream_calls.append(req) or httpx.Response(200))) as client:
+            worker = ReplayWorker(storage, settings, client)
+            return await worker.deliver(claimed, stage="replay")
+
+    status = asyncio.run(_run())
+    assert upstream_calls == []
+    assert status == "pending_retry"
+    traces, _ = storage.list_traces(event_id=ev["id"])
+    assert "disallowed private/internal IP" in (traces[0]["error"] or "")
 
 
 def test_dns_pinning_connects_to_ip_preserving_host_and_sni(tmp_path, monkeypatch):

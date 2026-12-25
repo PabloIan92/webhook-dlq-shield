@@ -311,29 +311,44 @@ class Storage:
     def stats(self, *, include_validation: bool = False, include_by_source: bool = False,
               include_reconciliation: bool = False) -> dict[str, Any]:
         with self.connect() as db:
-            counts = {row["status"]: row["count"] for row in db.execute(
-                "SELECT status, COUNT(*) AS count FROM events GROUP BY status")}
-            deduplicated = db.execute("SELECT value FROM counters WHERE name='deduplicated'").fetchone()["value"]
-            trace_count = db.execute("SELECT COUNT(*) AS c FROM traces").fetchone()["c"] if include_validation else 0
-            accepted_total = (
-                counts.get("pending_delivery", 0)
+            # Explicit read transaction so events, counters, traces, and by_source
+            # all read from one consistent SQLite WAL snapshot.
+            db.execute("BEGIN")
+            try:
+                counts = {row["status"]: row["count"] for row in db.execute(
+                    "SELECT status, COUNT(*) AS count FROM events GROUP BY status")}
+                deduplicated = db.execute("SELECT value FROM counters WHERE name='deduplicated'").fetchone()["value"]
+                trace_count = db.execute("SELECT COUNT(*) AS c FROM traces").fetchone()["c"] if include_validation else 0
+                by_source_rows = (
+                    list(db.execute("SELECT source, status, COUNT(*) AS count FROM events GROUP BY source, status"))
+                    if include_by_source
+                    else []
+                )
+            finally:
+                db.commit()
+
+            delivered = counts.get("delivered", 0)
+            pending_retry = (
+                counts.get("pending_retry", 0)
+                + counts.get("pending_delivery", 0)
                 + counts.get("delivering", 0)
-                + counts.get("pending_retry", 0)
-                + counts.get("delivered", 0)
-                + counts.get("dead_letter", 0)
             )
+            dead_letter = counts.get("dead_letter", 0)
+            rejected_validation = counts.get("rejected_validation", 0)
+            accepted_total = delivered + pending_retry + dead_letter
+            total_events = sum(counts.values())
+            unmatched_delta = total_events - (accepted_total + rejected_validation)
+
             result = {
                 "received": accepted_total,
-                "delivered": counts.get("delivered", 0),
+                "delivered": delivered,
                 "deduplicated": deduplicated,
-                "pending_retry": counts.get("pending_retry", 0) + counts.get("pending_delivery", 0) + counts.get("delivering", 0),
-                "dead_letter": counts.get("dead_letter", 0),
+                "pending_retry": pending_retry,
+                "dead_letter": dead_letter,
             }
             if include_by_source:
                 by_source: dict[str, dict[str, int]] = {}
-                for row in db.execute(
-                    "SELECT source, status, COUNT(*) AS count FROM events GROUP BY source, status"
-                ):
+                for row in by_source_rows:
                     source = row["source"]
                     status = row["status"]
                     count = row["count"]
@@ -349,19 +364,18 @@ class Storage:
                         bucket[status] += count
                 result["by_source"] = by_source
             if include_validation:
-                result["rejected_validation"] = counts.get("rejected_validation", 0)
+                result["rejected_validation"] = rejected_validation
                 result["total_traces"] = trace_count
             if include_reconciliation:
-                accounted = result["delivered"] + result["pending_retry"] + result["dead_letter"]
-                unmatched_delta = accepted_total - accounted
                 result["reconciliation"] = {
                     "received": accepted_total,
-                    "accounted": accounted,
+                    "accounted": accepted_total,
+                    "total_events": total_events,
                     "unmatched_delta": unmatched_delta,
-                    "delivered": result["delivered"],
-                    "pending_retry": result["pending_retry"],
-                    "dead_letter": result["dead_letter"],
-                    "rejected_validation": counts.get("rejected_validation", 0),
+                    "delivered": delivered,
+                    "pending_retry": pending_retry,
+                    "dead_letter": dead_letter,
+                    "rejected_validation": rejected_validation,
                     "balanced": unmatched_delta == 0,
                 }
         return result
