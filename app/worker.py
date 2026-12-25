@@ -38,6 +38,7 @@ class ReplayWorker:
                 response = await self.client.post(
                     self.settings.target_webhook_url,
                     content=event["payload"],
+                    follow_redirects=False,
                     headers={
                         "Content-Type": event["content_type"],
                         "X-Webhook-Source": event["source"],

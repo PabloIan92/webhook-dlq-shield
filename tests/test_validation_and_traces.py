@@ -580,3 +580,130 @@ def test_replay_worker_delivers_fails_closed_when_host_blocked(tmp_path):
     assert len(traces) == 1
     assert traces[0]["status"] == "failed_delivery"
     assert "ALLOWED_TARGET_HOSTS" in (traces[0]["error"] or "")
+
+
+# --- RFC 8785 (JCS) canonicalization, volatile fields & redirect hardening tests ---
+
+def test_jcs_number_normalization_and_bom_parity(factory):
+    """Cross-language numeric parity (1.0 vs 1 vs 1e0) and UTF-8 BOM stripping avoid false 409s."""
+    app = factory(lambda req: httpx.Response(200))
+    with TestClient(app) as client:
+        r1 = client.post(
+            "/webhooks/billing",
+            content=b'{"amount": 1.0, "zero": -0.0, "hundred": 1e2}',
+            headers={"Idempotency-Key": "jcs-num-1", "Content-Type": "application/json"},
+        )
+        assert r1.status_code == 202
+        event_id = r1.json()["event_id"]
+
+        r2 = client.post(
+            "/webhooks/billing",
+            content=b'\xef\xbb\xbf{"hundred":100,"zero":0,"amount":1}',
+            headers={"Idempotency-Key": "jcs-num-1", "Content-Type": "application/json"},
+        )
+        assert r2.status_code == 200
+        assert r2.json() == {"status": "duplicate_ignored", "event_id": event_id}
+
+
+def test_jcs_utf16_key_order_non_bmp():
+    """RFC 8785 Section 3.2.3: U+1F600 (surrogate 0xD83D 0xDE00) sorts BEFORE U+E000."""
+    from app.validation import canonicalize_json_jcs
+
+    # In Unicode code-point order, \ue000 (57344) < \U0001f600 (128512).
+    # In UTF-16 code-unit order (RFC 8785), \U0001f600 (0xD83D) < \ue000 (0xE000).
+    out = canonicalize_json_jcs({"\ue000": 1, "\U0001f600": 2})
+    assert out == '{"\U0001f600":2,"\ue000":1}'
+
+
+def test_nan_and_infinity_rejected_at_intake(factory):
+    """Non-standard JSON constants (NaN/Infinity) are rejected with 422 instead of silently hashed."""
+    app = factory(lambda req: httpx.Response(200), strict_validation=True)
+    with TestClient(app) as client:
+        for bad in (b'{"amount": NaN}', b'{"amount": Infinity}', b'{"amount": -Infinity}'):
+            resp = client.post(
+                "/webhooks/billing",
+                content=bad,
+                headers={"Content-Type": "application/json"},
+            )
+            assert resp.status_code == 422
+            assert resp.json()["errors"][0]["code"] == "invalid_json"
+
+
+def test_idempotency_ignore_fields_and_409_hash_prefixes(factory):
+    """Volatile transport fields configured via IDEMPOTENCY_IGNORE_FIELDS don't cause false 409; real drift returns hash prefixes."""
+    app = factory(
+        lambda req: httpx.Response(200),
+        idempotency_ignore_fields=("attempt", "sent_at"),
+    )
+    with TestClient(app) as client:
+        r1 = client.post(
+            "/webhooks/crm",
+            content=b'{"lead_id":"L1","amount":50,"attempt":1,"sent_at":"2026-12-25T01:00:00Z"}',
+            headers={"Idempotency-Key": "transport-1"},
+        )
+        assert r1.status_code == 202
+        event_id = r1.json()["event_id"]
+
+        # Retry with incremented attempt & sent_at -> true duplicate (200)
+        r2 = client.post(
+            "/webhooks/crm",
+            content=b'{"lead_id":"L1","amount":50.0,"attempt":2,"sent_at":"2026-12-25T01:02:00Z"}',
+            headers={"Idempotency-Key": "transport-1"},
+        )
+        assert r2.status_code == 200
+        assert r2.json() == {"status": "duplicate_ignored", "event_id": event_id}
+
+        # Mutated amount -> 409 with stored_hash_prefix & incoming_hash_prefix
+        r3 = client.post(
+            "/webhooks/crm",
+            content=b'{"lead_id":"L1","amount":99,"attempt":3,"sent_at":"2026-12-25T01:05:00Z"}',
+            headers={"Idempotency-Key": "transport-1"},
+        )
+        assert r3.status_code == 409
+        body = r3.json()
+        assert body["status"] == "idempotency_conflict"
+        assert len(body["stored_hash_prefix"]) == 12
+        assert len(body["incoming_hash_prefix"]) == 12
+        assert body["stored_hash_prefix"] != body["incoming_hash_prefix"]
+
+
+def test_headerless_retry_dedupes_across_reordered_json(factory):
+    """When Idempotency-Key is absent, canonical hash fallback still dedupes equivalent JSON retries."""
+    app = factory(lambda req: httpx.Response(200))
+    with TestClient(app) as client:
+        r1 = client.post("/webhooks/crm", content=b'{"a":1.0,"b":2}')
+        r2 = client.post("/webhooks/crm", content=b'{"b": 2, "a": 1}')
+        assert r1.status_code == 202
+        assert r2.status_code == 200
+        assert r2.json()["event_id"] == r1.json()["event_id"]
+
+
+def test_replay_worker_does_not_follow_302_redirects(tmp_path):
+    """ReplayWorker treats HTTP 302 as failed delivery and never follows redirects to unapproved hosts."""
+    import asyncio
+    from app.storage import Storage
+    from app.worker import ReplayWorker
+
+    seen_urls = []
+
+    def handler(request):
+        seen_urls.append(str(request.url))
+        return httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+
+    settings = Settings(
+        target_webhook_url="https://allowed.example.com/webhook",
+        database_path=str(tmp_path / "redir.sqlite3"),
+        allowed_target_hosts=("allowed.example.com",),
+    )
+    storage = Storage(settings.database_path)
+    event, _ = storage.insert_event("stripe", "k-redir-1", b'{"ok":true}', "application/json")
+    claimed = storage.claim(event["id"], settings.delivery_lease_seconds)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            worker = ReplayWorker(storage, settings, client)
+            return await worker.deliver(claimed, stage="replay")
+
+    status = asyncio.run(_run())
+    assert status == "pending_retry"
+    assert seen_urls == ["https://allowed.example.com/webhook"]

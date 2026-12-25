@@ -64,6 +64,7 @@ class Settings:
     telegram_chat_id: str = ""
     redis_url: str = ""  # Reserved for a future distributed queue adapter.
     allowed_target_hosts: tuple[str, ...] = ()
+    idempotency_ignore_fields: tuple[str, ...] = ()
 
     def is_target_host_allowed(self, url: str) -> bool:
         hostname = urlparse(url).hostname
@@ -130,4 +131,5 @@ def load_settings() -> Settings:
         telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", ""),
         redis_url=os.getenv("REDIS_URL", ""),
         allowed_target_hosts=_parse_tuple(os.getenv("ALLOWED_TARGET_HOSTS")),
+        idempotency_ignore_fields=_parse_tuple(os.getenv("IDEMPOTENCY_IGNORE_FIELDS")),
     ).validate()

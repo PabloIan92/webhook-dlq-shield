@@ -125,7 +125,9 @@ def create_app(settings: Settings | None = None,
             )
 
         payload = bytes(body)
-        dedupe_key = explicit_key or compute_idempotency_key(source, payload)
+        dedupe_key = explicit_key or compute_idempotency_key(
+            source, payload, ignore_fields=settings.idempotency_ignore_fields
+        )
 
         if settings.webhook_secret:
             expected = hmac.new(settings.webhook_secret.encode(), payload, hashlib.sha256).hexdigest()
@@ -186,8 +188,12 @@ def create_app(settings: Settings | None = None,
             source, dedupe_key, payload, content_type,
         )
         if not inserted:
-            existing_payload_hash = compute_canonical_payload_hash(bytes(event["payload"]))
-            new_payload_hash = compute_canonical_payload_hash(payload)
+            existing_payload_hash = compute_canonical_payload_hash(
+                bytes(event["payload"]), ignore_fields=settings.idempotency_ignore_fields
+            )
+            new_payload_hash = compute_canonical_payload_hash(
+                payload, ignore_fields=settings.idempotency_ignore_fields
+            )
             if existing_payload_hash != new_payload_hash:
                 # Idempotency key reused with a different payload
                 trace = storage.record_trace(
@@ -210,6 +216,8 @@ def create_app(settings: Settings | None = None,
                         "status": "idempotency_conflict",
                         "event_id": event["id"],
                         "idempotency_key": dedupe_key,
+                        "stored_hash_prefix": existing_payload_hash[:12],
+                        "incoming_hash_prefix": new_payload_hash[:12],
                     },
                     headers={"X-Trace-Id": trace["trace_id"], "X-Idempotency-Key": dedupe_key},
                 )

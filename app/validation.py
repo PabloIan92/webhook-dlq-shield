@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import re
 from typing import Any, Mapping
 
@@ -96,29 +97,80 @@ def sanitize_headers(headers: Mapping[str, str]) -> dict[str, str]:
     return sanitized
 
 
-def compute_idempotency_key(source: str, payload: bytes) -> str:
-    """Compute a deterministic SHA-256 idempotency key bound to source + payload."""
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed: {value}")
+
+
+def canonicalize_json_jcs(value: Any, *, ignore_fields: frozenset[str] = frozenset()) -> str:
+    """Serialize parsed JSON per RFC 8785 (JCS) without external dependencies.
+
+    - Rejects NaN / Infinity (allow_nan=False).
+    - Normalizes finite integral floats (1.0 -> 1, -0.0 -> 0) for Python/JS parity.
+    - Sorts object keys by UTF-16BE code units (RFC 8785 Section 3.2.3).
+    - Optionally strips top-level/nested transport fields listed in `ignore_fields`.
+    """
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("Non-finite float not allowed in canonical JSON")
+        if value == 0.0:
+            return "0"
+        if value.is_integer() and abs(value) < 1e21:
+            return str(int(value))
+        return json.dumps(value, allow_nan=False)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ",".join(canonicalize_json_jcs(item, ignore_fields=ignore_fields) for item in value) + "]"
+    if isinstance(value, dict):
+        keys = [k for k in value.keys() if k not in ignore_fields]
+        keys.sort(key=lambda k: k.encode("utf-16-be"))
+        parts = [
+            f"{json.dumps(k, ensure_ascii=False)}:{canonicalize_json_jcs(value[k], ignore_fields=ignore_fields)}"
+            for k in keys
+        ]
+        return "{" + ",".join(parts) + "}"
+    raise TypeError(f"Unsupported type for canonical JSON: {type(value).__name__}")
+
+
+def compute_canonical_payload_hash(
+    payload: bytes,
+    *,
+    ignore_fields: tuple[str, ...] = (),
+) -> str:
+    """Compute an RFC 8785 (JCS)-aligned SHA-256 hash for idempotency comparison.
+
+    Strips a leading UTF-8 BOM before decoding. Rejects NaN/Infinity in JSON.
+    Falls back to hashing the BOM-stripped raw bytes if payload is not valid JSON.
+    """
+    raw = payload[3:] if payload.startswith(b"\xef\xbb\xbf") else payload
+    try:
+        decoded = raw.decode("utf-8")
+        parsed = json.loads(decoded, parse_constant=_reject_json_constant)
+        canonical = canonicalize_json_jcs(parsed, ignore_fields=frozenset(ignore_fields))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+        return hashlib.sha256(raw).hexdigest()
+
+
+def compute_idempotency_key(
+    source: str,
+    payload: bytes,
+    *,
+    ignore_fields: tuple[str, ...] = (),
+) -> str:
+    """Compute a deterministic SHA-256 idempotency key bound to source + canonical payload."""
+    canonical_hash = compute_canonical_payload_hash(payload, ignore_fields=ignore_fields)
     hasher = hashlib.sha256()
     hasher.update(source.encode("utf-8"))
     hasher.update(b":")
-    hasher.update(payload)
+    hasher.update(canonical_hash.encode("ascii"))
     return hasher.hexdigest()
-
-
-def compute_canonical_payload_hash(payload: bytes) -> str:
-    """Compute a canonical hash for payload idempotency comparison.
-
-    Parses valid UTF-8 JSON and re-serializes with sort_keys=True,
-    separators=(',', ':'), ensure_ascii=False. If the payload is not
-    valid UTF-8 JSON, falls back to hashing the raw bytes.
-    """
-    try:
-        decoded = payload.decode("utf-8")
-        parsed = json.loads(decoded)
-        canonical = json.dumps(parsed, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return hashlib.sha256(payload).hexdigest()
 
 
 def resolve_idempotency_headers(headers: Mapping[str, str]) -> tuple[str | None, str | None]:
@@ -295,8 +347,9 @@ def validate_webhook_payload(payload: bytes, headers: Mapping[str, str],
         )
 
     try:
-        decoded = payload.decode("utf-8")
-        parsed = json.loads(decoded)
+        raw_json = payload[3:] if payload.startswith(b"\xef\xbb\xbf") else payload
+        decoded = raw_json.decode("utf-8")
+        parsed = json.loads(decoded, parse_constant=_reject_json_constant)
     except UnicodeDecodeError:
         return ValidationResult(
             valid=False,
@@ -307,13 +360,14 @@ def validate_webhook_payload(payload: bytes, headers: Mapping[str, str],
             }],
             http_status=422,
         )
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, ValueError) as exc:
+        msg = f"{exc.msg} (line {exc.lineno}, col {exc.colno})" if isinstance(exc, json.JSONDecodeError) else str(exc)
         return ValidationResult(
             valid=False,
             errors=[{
                 "field": "body",
                 "code": "invalid_json",
-                "message": f"Malformed JSON payload: {exc.msg} (line {exc.lineno}, col {exc.colno})",
+                "message": f"Malformed JSON payload: {msg}",
             }],
             http_status=422,
         )
