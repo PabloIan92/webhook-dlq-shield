@@ -1,8 +1,11 @@
 """Delivery and replay operations with structured trace instrumentation."""
 
 import asyncio
+import ipaddress
 import logging
+import socket
 import time
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -12,6 +15,49 @@ from app.storage import Storage
 from app.validation import sanitize_text
 
 logger = logging.getLogger(__name__)
+
+
+def _is_disallowed_ip(ip_str: str) -> bool:
+    addr = ipaddress.ip_address(ip_str)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def resolve_and_pin_target(url: str) -> tuple[str, str, str]:
+    """Resolve target host once, reject private/internal IPs, and return (pinned_url, host_header, sni_hostname)."""
+    parsed = urlsplit(url)
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError("Target URL missing hostname")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    if not infos:
+        raise ValueError(f"DNS resolution returned no addresses for {hostname}")
+
+    pinned_ip: str | None = None
+    for _, _, _, _, sockaddr in infos:
+        ip_str = str(sockaddr[0])
+        if _is_disallowed_ip(ip_str):
+            raise ValueError(f"Target host resolved to disallowed private/internal IP: {ip_str}")
+        if pinned_ip is None:
+            pinned_ip = ip_str
+    assert pinned_ip is not None
+
+    ip_netloc = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    default_port = 443 if parsed.scheme == "https" else 80
+    if port != default_port:
+        ip_netloc = f"{ip_netloc}:{port}"
+    host_header = f"{hostname}:{port}" if parsed.port else hostname
+    pinned_url = urlunsplit((parsed.scheme, ip_netloc, parsed.path, parsed.query, parsed.fragment))
+    return pinned_url, host_header, hostname
 
 
 class ReplayWorker:
@@ -35,21 +81,34 @@ class ReplayWorker:
             error = "Target host blocked by ALLOWED_TARGET_HOSTS"
         else:
             try:
-                response = await self.client.post(
-                    self.settings.target_webhook_url,
-                    content=event["payload"],
-                    follow_redirects=False,
-                    headers={
-                        "Content-Type": event["content_type"],
-                        "X-Webhook-Source": event["source"],
-                        "X-Webhook-Event-Id": event["id"],
-                        "X-Idempotency-Key": event["dedupe_key"],
-                    },
-                )
+                post_url = self.settings.target_webhook_url
+                req_headers = {
+                    "Content-Type": event["content_type"],
+                    "X-Webhook-Source": event["source"],
+                    "X-Webhook-Event-Id": event["id"],
+                    "X-Idempotency-Key": event["dedupe_key"],
+                }
+                req_extensions: dict[str, str] | None = None
+                if self.settings.block_private_target_ips:
+                    pinned_url, host_header, sni_host = resolve_and_pin_target(post_url)
+                    post_url = pinned_url
+                    req_headers["Host"] = host_header
+                    if post_url.startswith("https://"):
+                        req_extensions = {"sni_hostname": sni_host}
+
+                post_kwargs: dict = {
+                    "content": event["payload"],
+                    "follow_redirects": False,
+                    "headers": req_headers,
+                }
+                if req_extensions:
+                    post_kwargs["extensions"] = req_extensions
+
+                response = await self.client.post(post_url, **post_kwargs)
                 http_status = response.status_code
                 if not 200 <= response.status_code < 300:
                     error = f"Target returned HTTP {response.status_code}"
-            except httpx.RequestError as exc:
+            except (httpx.RequestError, ValueError, OSError) as exc:
                 error = sanitize_text(f"{type(exc).__name__}: {str(exc)[:300]}")
         latency_ms = (time.perf_counter() - t0) * 1000.0
         status = self.storage.complete(

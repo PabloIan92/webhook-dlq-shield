@@ -3,11 +3,14 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import math
 import re
 from typing import Any, Mapping
 
 from app.config import Settings
+
+logger = logging.getLogger(__name__)
 
 SENSITIVE_HEADER_NAMES = frozenset({
     "authorization",
@@ -101,13 +104,19 @@ def _reject_json_constant(value: str) -> Any:
     raise ValueError(f"Non-standard JSON constant not allowed: {value}")
 
 
-def canonicalize_json_jcs(value: Any, *, ignore_fields: frozenset[str] = frozenset()) -> str:
+def canonicalize_json_jcs(
+    value: Any,
+    *,
+    ignore_fields: frozenset[str] = frozenset(),
+    ignored_seen: set[str] | None = None,
+) -> str:
     """Serialize parsed JSON per RFC 8785 (JCS) without external dependencies.
 
     - Rejects NaN / Infinity (allow_nan=False).
     - Normalizes finite integral floats (1.0 -> 1, -0.0 -> 0) for Python/JS parity.
     - Sorts object keys by UTF-16BE code units (RFC 8785 Section 3.2.3).
-    - Optionally strips top-level/nested transport fields listed in `ignore_fields`.
+    - Optionally strips top-level/nested transport fields listed in `ignore_fields`
+      and records stripped field names in `ignored_seen` for audit logging.
     """
     if value is None:
         return "null"
@@ -126,12 +135,21 @@ def canonicalize_json_jcs(value: Any, *, ignore_fields: frozenset[str] = frozens
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False)
     if isinstance(value, list):
-        return "[" + ",".join(canonicalize_json_jcs(item, ignore_fields=ignore_fields) for item in value) + "]"
+        return "[" + ",".join(
+            canonicalize_json_jcs(item, ignore_fields=ignore_fields, ignored_seen=ignored_seen)
+            for item in value
+        ) + "]"
     if isinstance(value, dict):
-        keys = [k for k in value.keys() if k not in ignore_fields]
+        keys: list[str] = []
+        for k in value.keys():
+            if k in ignore_fields:
+                if ignored_seen is not None:
+                    ignored_seen.add(k)
+            else:
+                keys.append(k)
         keys.sort(key=lambda k: k.encode("utf-16-be"))
         parts = [
-            f"{json.dumps(k, ensure_ascii=False)}:{canonicalize_json_jcs(value[k], ignore_fields=ignore_fields)}"
+            f"{json.dumps(k, ensure_ascii=False)}:{canonicalize_json_jcs(value[k], ignore_fields=ignore_fields, ignored_seen=ignored_seen)}"
             for k in keys
         ]
         return "{" + ",".join(parts) + "}"
@@ -146,13 +164,21 @@ def compute_canonical_payload_hash(
     """Compute an RFC 8785 (JCS)-aligned SHA-256 hash for idempotency comparison.
 
     Strips a leading UTF-8 BOM before decoding. Rejects NaN/Infinity in JSON.
+    Logs any fields stripped via `ignore_fields` so normalization is auditable.
     Falls back to hashing the BOM-stripped raw bytes if payload is not valid JSON.
     """
     raw = payload[3:] if payload.startswith(b"\xef\xbb\xbf") else payload
     try:
         decoded = raw.decode("utf-8")
         parsed = json.loads(decoded, parse_constant=_reject_json_constant)
-        canonical = canonicalize_json_jcs(parsed, ignore_fields=frozenset(ignore_fields))
+        ignored_seen: set[str] = set()
+        canonical = canonicalize_json_jcs(
+            parsed,
+            ignore_fields=frozenset(ignore_fields),
+            ignored_seen=ignored_seen,
+        )
+        if ignored_seen:
+            logger.info("idempotency_ignored_fields_stripped fields=%s", ",".join(sorted(ignored_seen)))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
         return hashlib.sha256(raw).hexdigest()

@@ -760,3 +760,92 @@ def test_stats_reconciliation_invariant_balanced(factory):
         assert rec["dead_letter"] == 0
         assert rec["accounted"] == 2
         assert rec["balanced"] is True
+
+
+def test_ignored_fields_emit_audit_log(caplog):
+    """Stripping IDEMPOTENCY_IGNORE_FIELDS emits an auditable log line rather than failing silently."""
+    import logging
+    from app.validation import compute_canonical_payload_hash
+
+    with caplog.at_level(logging.INFO, logger="app.validation"):
+        h = compute_canonical_payload_hash(
+            b'{"lead_id":"1","attempt":2,"sent_at":"2026-12-25T00:00:00Z"}',
+            ignore_fields=("attempt", "sent_at"),
+        )
+    assert len(h) == 64
+    assert any("idempotency_ignored_fields_stripped fields=attempt,sent_at" in r.message for r in caplog.records)
+
+
+def test_dns_pinning_blocks_private_and_loopback_ips(tmp_path, monkeypatch):
+    """BLOCK_PRIVATE_TARGET_IPS=true rejects hosts resolving to loopback or cloud metadata IPs before connecting."""
+    import asyncio
+    import socket
+    from app.storage import Storage
+    from app.worker import ReplayWorker
+
+    upstream_calls = []
+
+    def fake_getaddrinfo(host, port, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    settings = Settings(
+        target_webhook_url="https://rebind.example.com/hook",
+        database_path=str(tmp_path / "rebind.sqlite3"),
+        allowed_target_hosts=("rebind.example.com",),
+        block_private_target_ips=True,
+    )
+    storage = Storage(settings.database_path)
+    ev, _ = storage.insert_event("stripe", "k-rebind", b'{"ok":true}', "application/json")
+    claimed = storage.claim(ev["id"], 30.0)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: upstream_calls.append(req) or httpx.Response(200))) as client:
+            worker = ReplayWorker(storage, settings, client)
+            return await worker.deliver(claimed, stage="replay")
+
+    status = asyncio.run(_run())
+    assert upstream_calls == [], "Upstream must NOT be called when DNS resolves to private/metadata IP"
+    assert status == "pending_retry"
+    traces, _ = storage.list_traces(event_id=ev["id"])
+    assert "disallowed private/internal IP" in (traces[0]["error"] or "")
+
+
+def test_dns_pinning_connects_to_ip_preserving_host_and_sni(tmp_path, monkeypatch):
+    """DNS pinning connects directly to the resolved public IP while preserving Host header and TLS SNI."""
+    import asyncio
+    import socket
+    from app.storage import Storage
+    from app.worker import ReplayWorker
+
+    captured = []
+
+    def fake_getaddrinfo(host, port, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    def handler(request):
+        captured.append(request)
+        return httpx.Response(200)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    settings = Settings(
+        target_webhook_url="https://hooks.example.com/ingest",
+        database_path=str(tmp_path / "pin.sqlite3"),
+        allowed_target_hosts=("hooks.example.com",),
+        block_private_target_ips=True,
+    )
+    storage = Storage(settings.database_path)
+    ev, _ = storage.insert_event("stripe", "k-pin", b'{"ok":true}', "application/json")
+    claimed = storage.claim(ev["id"], 30.0)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            worker = ReplayWorker(storage, settings, client)
+            return await worker.deliver(claimed, stage="replay")
+
+    status = asyncio.run(_run())
+    assert status == "delivered"
+    assert len(captured) == 1
+    assert str(captured[0].url) == "https://93.184.216.34/ingest"
+    assert captured[0].headers["host"] == "hooks.example.com"
+    assert captured[0].extensions.get("sni_hostname") == "hooks.example.com"
