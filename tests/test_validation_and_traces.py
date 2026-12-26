@@ -943,3 +943,41 @@ def test_dns_pinning_connects_to_ip_preserving_host_and_sni(tmp_path, monkeypatc
     assert str(captured[0].url) == "https://93.184.216.34/ingest"
     assert captured[0].headers["host"] == "hooks.example.com"
     assert captured[0].extensions.get("sni_hostname") == "hooks.example.com"
+
+
+def test_replay_preserves_original_webhook_received_at_header(tmp_path):
+    """Out-of-order replay safety: X-Webhook-Received-At preserves original intake timestamp across retries/replays."""
+    import asyncio
+    from app.storage import Storage
+    from app.worker import ReplayWorker
+
+    seen_headers = []
+
+    def handler(request):
+        seen_headers.append(dict(request.headers))
+        return httpx.Response(503 if len(seen_headers) == 1 else 200)
+
+    settings = Settings(
+        target_webhook_url="https://hooks.example.com/crm",
+        database_path=str(tmp_path / "recv_at.sqlite3"),
+        allowed_target_hosts=("hooks.example.com",),
+    )
+    storage = Storage(settings.database_path)
+    ev, _ = storage.insert_event("crm", "k-order-1", b'{"lead":"L1","status":"new"}', "application/json")
+    first_claim = storage.claim(ev["id"], 30.0)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            worker = ReplayWorker(storage, settings, client)
+            s1 = await worker.deliver(first_claim, stage="delivery")
+            assert s1 == "pending_retry"
+            await asyncio.sleep(0.05)
+            s2 = await worker.replay_event(ev["id"], reset_dead=True)
+            assert s2 == "delivered"
+
+    asyncio.run(_run())
+    assert len(seen_headers) == 2
+    assert seen_headers[0]["x-webhook-received-at"] == seen_headers[1]["x-webhook-received-at"]
+    assert seen_headers[0]["x-webhook-received-at"].endswith("Z")
+    assert seen_headers[0]["x-webhook-replayed"] == "false"
+    assert seen_headers[1]["x-webhook-replayed"] == "true"

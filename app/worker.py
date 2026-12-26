@@ -1,6 +1,7 @@
 """Delivery and replay operations with structured trace instrumentation."""
 
 import asyncio
+from datetime import datetime, timezone
 import ipaddress
 import logging
 import socket
@@ -93,11 +94,16 @@ class ReplayWorker:
         else:
             try:
                 post_url = self.settings.target_webhook_url
+                received_iso = datetime.fromtimestamp(
+                    float(event["created_at"]), tz=timezone.utc
+                ).isoformat().replace("+00:00", "Z")
                 req_headers = {
                     "Content-Type": event["content_type"],
                     "X-Webhook-Source": event["source"],
                     "X-Webhook-Event-Id": event["id"],
                     "X-Idempotency-Key": event["dedupe_key"],
+                    "X-Webhook-Received-At": received_iso,
+                    "X-Webhook-Replayed": "true" if stage == "replay" else "false",
                 }
                 req_extensions: dict[str, str] | None = None
                 if self.settings.block_private_target_ips:
