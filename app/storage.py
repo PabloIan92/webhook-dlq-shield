@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import random
@@ -383,14 +384,26 @@ class Storage:
     MAX_RECONCILE_WINDOW_SECONDS = 7 * 86400.0
 
     @staticmethod
-    def _parse_reconcile_cursor(cursor: str) -> tuple[float, int]:
-        parts = cursor.split(":", 1)
-        if len(parts) != 2:
-            raise ValueError("Invalid cursor format; expected '<created_at>:<rowid>'")
+    def _reconcile_window_hash(
+        since_f: float, until_f: float, edge_slack_f: float, source: str | None
+    ) -> str:
+        raw = f"{since_f:.6f}|{until_f:.6f}|{edge_slack_f:.6f}|{source or ''}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:12]
+
+    @staticmethod
+    def _parse_reconcile_cursor(cursor: str, expected_window_hash: str) -> tuple[float, int]:
+        parts = cursor.split(":")
+        if len(parts) != 3:
+            raise ValueError("Invalid cursor format; expected '<created_at>:<rowid>:<window_hash>'")
         ts = float(parts[0])
         rid = int(parts[1])
+        win_hash = parts[2]
         if ts < 0 or rid < 0:
             raise ValueError("Invalid negative cursor values")
+        if win_hash != expected_window_hash:
+            raise ValueError(
+                "Cursor window hash mismatch: reuse the exact 'since', 'until', 'edge_slack_seconds', and 'source' from page 1"
+            )
         return ts, rid
 
     def reconcile_id_sets(
@@ -403,18 +416,20 @@ class Storage:
         limit: int = 5000,
         cursor: str | None = None,
     ) -> dict[str, Any]:
-        """Return bounded ID sets (intake vs delivered vs unprocessed) for a capped time window with edge slack and keyset pagination."""
+        """Return bounded ID sets (intake vs delivered vs unprocessed) for a capped time window with edge slack and window-bound keyset pagination."""
         since_f = float(since)
         until_f = float(until)
+        edge_slack_f = max(0.0, float(edge_slack_seconds))
         if until_f < since_f:
             raise ValueError("'until' must be greater than or equal to 'since'")
         if (until_f - since_f) > self.MAX_RECONCILE_WINDOW_SECONDS:
             raise ValueError(
                 f"Window span exceeds maximum allowed {int(self.MAX_RECONCILE_WINDOW_SECONDS)} seconds (7 days)"
             )
-        cursor_tuple = self._parse_reconcile_cursor(cursor) if cursor else None
+        window_hash = self._reconcile_window_hash(since_f, until_f, edge_slack_f, source)
+        cursor_tuple = self._parse_reconcile_cursor(cursor, window_hash) if cursor else None
 
-        effective_until = until_f - max(0.0, float(edge_slack_seconds))
+        effective_until = until_f - edge_slack_f
         bounded_limit = max(1, min(int(limit), 5000))
         if effective_until < since_f:
             return {
@@ -459,7 +474,11 @@ class Storage:
 
         truncated = len(rows) > bounded_limit
         rows = rows[:bounded_limit]
-        next_cursor = f"{rows[-1]['created_at']}:{rows[-1]['rowid']}" if (truncated and rows) else None
+        next_cursor = (
+            f"{rows[-1]['created_at']}:{rows[-1]['rowid']}:{window_hash}"
+            if (truncated and rows)
+            else None
+        )
         intake_ids = [r["dedupe_key"] for r in rows]
         delivered_ids = [r["dedupe_key"] for r in rows if r["status"] == "delivered"]
         delivered_set = set(delivered_ids)

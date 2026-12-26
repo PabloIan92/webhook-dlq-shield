@@ -1112,6 +1112,13 @@ def test_reconcile_ids_caps_window_and_paginates_with_keyset_cursor(factory):
         assert p1["truncated"] is True
         assert p1["next_cursor"]
 
+        # Shifting until by even +1s with the same cursor fails closed with 422 (window hash mismatch)
+        drifted = client.get(
+            f"/reconcile/ids?since={t0}&until={now + 1.0}&edge_slack_seconds=0&limit=2&cursor={p1['next_cursor']}"
+        )
+        assert drifted.status_code == 422
+        assert "window hash mismatch" in drifted.json()["detail"].lower()
+
         p2 = client.get(
             f"/reconcile/ids?since={t0}&until={now}&edge_slack_seconds=0&limit=2&cursor={p1['next_cursor']}"
         ).json()
