@@ -380,6 +380,19 @@ class Storage:
                 }
         return result
 
+    MAX_RECONCILE_WINDOW_SECONDS = 7 * 86400.0
+
+    @staticmethod
+    def _parse_reconcile_cursor(cursor: str) -> tuple[float, int]:
+        parts = cursor.split(":", 1)
+        if len(parts) != 2:
+            raise ValueError("Invalid cursor format; expected '<created_at>:<rowid>'")
+        ts = float(parts[0])
+        rid = int(parts[1])
+        if ts < 0 or rid < 0:
+            raise ValueError("Invalid negative cursor values")
+        return ts, rid
+
     def reconcile_id_sets(
         self,
         *,
@@ -388,17 +401,29 @@ class Storage:
         edge_slack_seconds: float = 7200.0,
         source: str | None = None,
         limit: int = 5000,
+        cursor: str | None = None,
     ) -> dict[str, Any]:
-        """Return bounded ID sets (intake vs delivered vs unprocessed) for a time window with edge slack."""
-        effective_until = until - max(0.0, float(edge_slack_seconds))
+        """Return bounded ID sets (intake vs delivered vs unprocessed) for a capped time window with edge slack and keyset pagination."""
+        since_f = float(since)
+        until_f = float(until)
+        if until_f < since_f:
+            raise ValueError("'until' must be greater than or equal to 'since'")
+        if (until_f - since_f) > self.MAX_RECONCILE_WINDOW_SECONDS:
+            raise ValueError(
+                f"Window span exceeds maximum allowed {int(self.MAX_RECONCILE_WINDOW_SECONDS)} seconds (7 days)"
+            )
+        cursor_tuple = self._parse_reconcile_cursor(cursor) if cursor else None
+
+        effective_until = until_f - max(0.0, float(edge_slack_seconds))
         bounded_limit = max(1, min(int(limit), 5000))
-        if effective_until < since:
+        if effective_until < since_f:
             return {
                 "window": {
-                    "since": since,
-                    "until": until,
+                    "since": since_f,
+                    "until": until_f,
                     "effective_until": effective_until,
                     "edge_slack_seconds": float(edge_slack_seconds),
+                    "max_window_seconds": int(self.MAX_RECONCILE_WINDOW_SECONDS),
                     "source": source,
                 },
                 "intake_ids": [],
@@ -406,13 +431,17 @@ class Storage:
                 "unprocessed_ids": [],
                 "counts": {"intake": 0, "delivered": 0, "unprocessed": 0},
                 "truncated": False,
+                "next_cursor": None,
             }
 
         clauses = ["status != 'rejected_validation'", "created_at >= ?", "created_at <= ?"]
-        params: list[Any] = [float(since), float(effective_until)]
+        params: list[Any] = [since_f, effective_until]
         if source is not None:
             clauses.append("source = ?")
             params.append(source)
+        if cursor_tuple is not None:
+            clauses.append("(created_at > ? OR (created_at = ? AND rowid > ?))")
+            params.extend([cursor_tuple[0], cursor_tuple[0], cursor_tuple[1]])
         where_sql = " AND ".join(clauses)
 
         with self.connect() as db:
@@ -420,7 +449,7 @@ class Storage:
             try:
                 rows = list(
                     db.execute(
-                        f"SELECT id, dedupe_key, status FROM events WHERE {where_sql} "
+                        f"SELECT rowid, id, dedupe_key, status, created_at FROM events WHERE {where_sql} "
                         "ORDER BY created_at ASC, rowid ASC LIMIT ?",
                         (*params, bounded_limit + 1),
                     )
@@ -430,16 +459,18 @@ class Storage:
 
         truncated = len(rows) > bounded_limit
         rows = rows[:bounded_limit]
+        next_cursor = f"{rows[-1]['created_at']}:{rows[-1]['rowid']}" if (truncated and rows) else None
         intake_ids = [r["dedupe_key"] for r in rows]
         delivered_ids = [r["dedupe_key"] for r in rows if r["status"] == "delivered"]
         delivered_set = set(delivered_ids)
         unprocessed_ids = [k for k in intake_ids if k not in delivered_set]
         return {
             "window": {
-                "since": float(since),
-                "until": float(until),
+                "since": since_f,
+                "until": until_f,
                 "effective_until": effective_until,
                 "edge_slack_seconds": float(edge_slack_seconds),
+                "max_window_seconds": int(self.MAX_RECONCILE_WINDOW_SECONDS),
                 "source": source,
             },
             "intake_ids": intake_ids,
@@ -451,6 +482,7 @@ class Storage:
                 "unprocessed": len(unprocessed_ids),
             },
             "truncated": truncated,
+            "next_cursor": next_cursor,
         }
 
     def record_trace(

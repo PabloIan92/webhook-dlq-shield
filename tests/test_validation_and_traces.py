@@ -1007,3 +1007,40 @@ def test_reconcile_ids_diffs_exact_id_sets_and_respects_edge_slack(factory):
         slacked = client.get(f"/reconcile/ids?since={t0}&until={time.time() + 1.0}&edge_slack_seconds=7200").json()
         assert slacked["unprocessed_ids"] == []
         assert slacked["counts"]["intake"] == 0
+
+
+def test_reconcile_ids_caps_window_and_paginates_with_keyset_cursor(factory):
+    """GET /reconcile/ids rejects windows > 7 days (422) and paginates bounded slices via (created_at, rowid) cursor."""
+    responses = [200, 503, 200]
+    app = factory(lambda req: httpx.Response(responses.pop(0)))
+    with TestClient(app) as client:
+        t0 = time.time() - 5.0
+        for key in ("pg-1", "pg-2", "pg-3"):
+            r = client.post("/webhooks/orders", content=f'{{"k":"{key}"}}'.encode(), headers={"Idempotency-Key": key})
+            assert r.status_code == 202
+
+        now = time.time() + 1.0
+        # Window > 7 days rejected with 422
+        too_wide = client.get(f"/reconcile/ids?since={now - 8 * 86400}&until={now}&edge_slack_seconds=0")
+        assert too_wide.status_code == 422
+        assert "7 days" in too_wide.json()["detail"]
+
+        # Malformed cursor rejected with 422
+        bad_cur = client.get(f"/reconcile/ids?since={t0}&until={now}&edge_slack_seconds=0&cursor=garbage")
+        assert bad_cur.status_code == 422
+
+        # Keyset pagination with limit=2 walks all 3 IDs with zero gaps or duplicates
+        p1 = client.get(f"/reconcile/ids?since={t0}&until={now}&edge_slack_seconds=0&limit=2").json()
+        assert p1["intake_ids"] == ["pg-1", "pg-2"]
+        assert p1["unprocessed_ids"] == ["pg-2"]
+        assert p1["truncated"] is True
+        assert p1["next_cursor"]
+
+        p2 = client.get(
+            f"/reconcile/ids?since={t0}&until={now}&edge_slack_seconds=0&limit=2&cursor={p1['next_cursor']}"
+        ).json()
+        assert p2["intake_ids"] == ["pg-3"]
+        assert p2["delivered_ids"] == ["pg-3"]
+        assert p2["unprocessed_ids"] == []
+        assert p2["truncated"] is False
+        assert p2["next_cursor"] is None

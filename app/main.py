@@ -427,18 +427,23 @@ def create_app(settings: Settings | None = None,
         edge_slack_seconds: float = Query(default=7200.0, ge=0.0, le=86400.0),
         source: str | None = Query(default=None),
         limit: int = Query(default=1000, ge=1, le=5000),
+        cursor: str | None = Query(default=None),
     ):
         require_admin(x_admin_api_key)
         now = time.time()
         window_until = now if until is None else until
         window_since = max(0.0, window_until - 86400.0) if since is None else since
-        return storage.reconcile_id_sets(
-            since=window_since,
-            until=window_until,
-            edge_slack_seconds=edge_slack_seconds,
-            source=source,
-            limit=limit,
-        )
+        try:
+            return storage.reconcile_id_sets(
+                since=window_since,
+                until=window_until,
+                edge_slack_seconds=edge_slack_seconds,
+                source=source,
+                limit=limit,
+                cursor=cursor,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
 
     @app.get("/health")
     def health():
