@@ -419,6 +419,27 @@ def create_app(settings: Settings | None = None,
             headers={"X-Reconciliation-Unmatched-Delta": str(unmatched_delta)},
         )
 
+    @app.get("/reconcile/ids")
+    def reconcile_ids(
+        x_admin_api_key: str | None = Header(default=None),
+        since: float | None = Query(default=None, ge=0.0),
+        until: float | None = Query(default=None, ge=0.0),
+        edge_slack_seconds: float = Query(default=7200.0, ge=0.0, le=86400.0),
+        source: str | None = Query(default=None),
+        limit: int = Query(default=1000, ge=1, le=5000),
+    ):
+        require_admin(x_admin_api_key)
+        now = time.time()
+        window_until = now if until is None else until
+        window_since = max(0.0, window_until - 86400.0) if since is None else since
+        return storage.reconcile_id_sets(
+            since=window_since,
+            until=window_until,
+            edge_slack_seconds=edge_slack_seconds,
+            source=source,
+            limit=limit,
+        )
+
     @app.get("/health")
     def health():
         try:

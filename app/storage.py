@@ -380,6 +380,79 @@ class Storage:
                 }
         return result
 
+    def reconcile_id_sets(
+        self,
+        *,
+        since: float,
+        until: float,
+        edge_slack_seconds: float = 7200.0,
+        source: str | None = None,
+        limit: int = 5000,
+    ) -> dict[str, Any]:
+        """Return bounded ID sets (intake vs delivered vs unprocessed) for a time window with edge slack."""
+        effective_until = until - max(0.0, float(edge_slack_seconds))
+        bounded_limit = max(1, min(int(limit), 5000))
+        if effective_until < since:
+            return {
+                "window": {
+                    "since": since,
+                    "until": until,
+                    "effective_until": effective_until,
+                    "edge_slack_seconds": float(edge_slack_seconds),
+                    "source": source,
+                },
+                "intake_ids": [],
+                "delivered_ids": [],
+                "unprocessed_ids": [],
+                "counts": {"intake": 0, "delivered": 0, "unprocessed": 0},
+                "truncated": False,
+            }
+
+        clauses = ["status != 'rejected_validation'", "created_at >= ?", "created_at <= ?"]
+        params: list[Any] = [float(since), float(effective_until)]
+        if source is not None:
+            clauses.append("source = ?")
+            params.append(source)
+        where_sql = " AND ".join(clauses)
+
+        with self.connect() as db:
+            db.execute("BEGIN")
+            try:
+                rows = list(
+                    db.execute(
+                        f"SELECT id, dedupe_key, status FROM events WHERE {where_sql} "
+                        "ORDER BY created_at ASC, rowid ASC LIMIT ?",
+                        (*params, bounded_limit + 1),
+                    )
+                )
+            finally:
+                db.commit()
+
+        truncated = len(rows) > bounded_limit
+        rows = rows[:bounded_limit]
+        intake_ids = [r["dedupe_key"] for r in rows]
+        delivered_ids = [r["dedupe_key"] for r in rows if r["status"] == "delivered"]
+        delivered_set = set(delivered_ids)
+        unprocessed_ids = [k for k in intake_ids if k not in delivered_set]
+        return {
+            "window": {
+                "since": float(since),
+                "until": float(until),
+                "effective_until": effective_until,
+                "edge_slack_seconds": float(edge_slack_seconds),
+                "source": source,
+            },
+            "intake_ids": intake_ids,
+            "delivered_ids": delivered_ids,
+            "unprocessed_ids": unprocessed_ids,
+            "counts": {
+                "intake": len(intake_ids),
+                "delivered": len(delivered_ids),
+                "unprocessed": len(unprocessed_ids),
+            },
+            "truncated": truncated,
+        }
+
     def record_trace(
         self,
         *,

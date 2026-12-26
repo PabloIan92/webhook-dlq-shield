@@ -981,3 +981,29 @@ def test_replay_preserves_original_webhook_received_at_header(tmp_path):
     assert seen_headers[0]["x-webhook-received-at"].endswith("Z")
     assert seen_headers[0]["x-webhook-replayed"] == "false"
     assert seen_headers[1]["x-webhook-replayed"] == "true"
+
+
+def test_reconcile_ids_diffs_exact_id_sets_and_respects_edge_slack(factory):
+    """GET /reconcile/ids returns exact intake/delivered/unprocessed ID sets and excludes in-flight events inside edge slack."""
+    responses = [200, 503, 503]
+    app = factory(lambda req: httpx.Response(responses.pop(0)))
+    with TestClient(app) as client:
+        t0 = time.time() - 5.0
+        r1 = client.post("/webhooks/orders", content=b'{"id":"1"}', headers={"Idempotency-Key": "ord-ok"})
+        r2 = client.post("/webhooks/orders", content=b'{"id":"2"}', headers={"Idempotency-Key": "ord-miss"})
+        assert r1.status_code == 202 and r2.status_code == 202
+
+        # With edge_slack_seconds=0, both events are inside the window and exact ID sets diff cleanly
+        now = time.time() + 1.0
+        full = client.get(f"/reconcile/ids?since={t0}&until={now}&edge_slack_seconds=0&source=orders").json()
+        assert full["intake_ids"] == ["ord-ok", "ord-miss"]
+        assert full["delivered_ids"] == ["ord-ok"]
+        assert full["unprocessed_ids"] == ["ord-miss"]
+        assert full["counts"] == {"intake": 2, "delivered": 1, "unprocessed": 1}
+
+        # With default 2-hour edge slack (7200s), brand-new events at the edge aren't falsely flagged as missing
+        r3 = client.post("/webhooks/orders", content=b'{"id":"3"}', headers={"Idempotency-Key": "ord-late"})
+        assert r3.status_code == 202
+        slacked = client.get(f"/reconcile/ids?since={t0}&until={time.time() + 1.0}&edge_slack_seconds=7200").json()
+        assert slacked["unprocessed_ids"] == []
+        assert slacked["counts"]["intake"] == 0
