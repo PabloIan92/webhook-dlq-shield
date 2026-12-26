@@ -430,6 +430,11 @@ def create_app(settings: Settings | None = None,
         cursor: str | None = Query(default=None),
     ):
         require_admin(x_admin_api_key)
+        if cursor is not None and (since is None or until is None):
+            raise HTTPException(
+                status_code=422,
+                detail="When using cursor pagination, pass explicit pinned 'since' and 'until' timestamps",
+            )
         now = time.time()
         window_until = now if until is None else until
         window_since = max(0.0, window_until - 86400.0) if since is None else since

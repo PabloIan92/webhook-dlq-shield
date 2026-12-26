@@ -756,8 +756,8 @@ def test_stats_reconciliation_invariant_balanced(factory):
         assert set(base.keys()) == {"received", "delivered", "deduplicated", "pending_retry", "dead_letter"}
 
         rec_resp = client.get("/stats?include_reconciliation=true")
-        assert rec_resp.headers["x-reconciliation-unmatched-delta"] == "0"
         rec = rec_resp.json()["reconciliation"]
+        assert int(rec_resp.headers["x-reconciliation-unmatched-delta"]) == rec["unmatched_delta"]
         assert rec["received"] == 2
         assert rec["delivered"] == 1
         assert rec["pending_retry"] == 1
@@ -765,6 +765,77 @@ def test_stats_reconciliation_invariant_balanced(factory):
         assert rec["accounted"] == 2
         assert rec["unmatched_delta"] == 0
         assert rec["balanced"] is True
+
+
+def test_stats_single_wal_snapshot_ignores_concurrent_writer(tmp_path):
+    """Explicit BEGIN in storage.stats() pins one WAL snapshot even when another connection commits mid-read."""
+    import sqlite3
+    from contextlib import contextmanager
+    from app.storage import Storage
+
+    storage = Storage(str(tmp_path / "wal_snap.sqlite3"))
+    ev1, _ = storage.insert_event("stripe", "snap-1", b'{"id":1}', "application/json")
+    storage.record_trace(
+        event_id=ev1["id"], idempotency_key="snap-1", source="stripe",
+        stage="intake", status="accepted", latency_ms=1.0,
+    )
+
+    real_connect = storage.connect
+    writer_committed = False
+
+    class InterleavedConn:
+        def __init__(self, inner: sqlite3.Connection):
+            self._inner = inner
+
+        def execute(self, sql: str, *args, **kwargs):
+            nonlocal writer_committed
+            res = self._inner.execute(sql, *args, **kwargs)
+            # Right after the first SELECT pins the WAL read snapshot, commit a brand-new event on a 2nd writer!
+            if not writer_committed and "GROUP BY status" in sql and "source" not in sql:
+                writer_committed = True
+                w = sqlite3.connect(storage.path, timeout=30, isolation_level=None)
+                try:
+                    w.execute("PRAGMA journal_mode=WAL")
+                    w.execute("BEGIN IMMEDIATE")
+                    w.execute(
+                        "INSERT INTO events (id, source, dedupe_key, payload, content_type, status, attempts, created_at, updated_at) "
+                        "VALUES ('ev-concurrent', 'stripe', 'snap-2', X'7B7D', 'application/json', 'delivered', 1, 1.0, 1.0)"
+                    )
+                    w.execute(
+                        "INSERT INTO traces (trace_id, event_id, idempotency_key, source, stage, status, validation_errors, latency_ms, attempt, created_at) "
+                        "VALUES ('tr-concurrent', 'ev-concurrent', 'snap-2', 'stripe', 'intake', 'accepted', '[]', 1.0, 0, '2026-12-26T00:00:00Z')"
+                    )
+                    w.commit()
+                finally:
+                    w.close()
+            return res
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    @contextmanager
+    def wrapped_connect():
+        with real_connect() as conn:
+            yield InterleavedConn(conn)
+
+    storage.connect = wrapped_connect  # type: ignore[method-assign]
+    snap = storage.stats(include_validation=True, include_by_source=True, include_reconciliation=True)
+
+    assert writer_committed is True
+    # Every query inside stats() must reflect the pre-commit snapshot (1 event, 1 trace), NOT 2!
+    assert snap["received"] == 1
+    assert snap["by_source"]["stripe"]["received"] == 1
+    assert snap["total_traces"] == 1
+    assert snap["reconciliation"]["unmatched_delta"] == 0
+    assert snap["reconciliation"]["balanced"] is True
+
+    # A subsequent fresh read sees the newly committed concurrent event (2 events, 2 traces)
+    storage.connect = real_connect  # type: ignore[method-assign]
+    fresh = storage.stats(include_validation=True, include_by_source=True, include_reconciliation=True)
+    assert fresh["received"] == 2
+    assert fresh["by_source"]["stripe"]["received"] == 2
+    assert fresh["total_traces"] == 2
+    assert fresh["reconciliation"]["unmatched_delta"] == 0
 
 
 def test_ignored_fields_emit_audit_log_with_key_and_without_values(factory, caplog):
@@ -1028,6 +1099,11 @@ def test_reconcile_ids_caps_window_and_paginates_with_keyset_cursor(factory):
         # Malformed cursor rejected with 422
         bad_cur = client.get(f"/reconcile/ids?since={t0}&until={now}&edge_slack_seconds=0&cursor=garbage")
         assert bad_cur.status_code == 422
+
+        # Cursor without explicit pinned since/until rejected with 422 so until=now cannot drift mid-walk
+        unpinned_cur = client.get("/reconcile/ids?edge_slack_seconds=0&cursor=1.0:1")
+        assert unpinned_cur.status_code == 422
+        assert "pinned" in unpinned_cur.json()["detail"]
 
         # Keyset pagination with limit=2 walks all 3 IDs with zero gaps or duplicates
         p1 = client.get(f"/reconcile/ids?since={t0}&until={now}&edge_slack_seconds=0&limit=2").json()

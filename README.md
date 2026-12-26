@@ -91,7 +91,8 @@ flowchart LR
 | `POST` | `/dlq/{event_id}/replay` | Idempotently replay one failed event (returns `already_delivered` without duplicate upstream calls if already delivered; re-validates `rejected_validation` events before forwarding). |
 | `GET` | `/traces?limit=100&offset=0` | Read-only structured traces (`trace_id`, `idempotency_key`, `source`, `status`, `validation_errors`, `latency_ms`, `attempt`, `http_status`, `created_at`) with sensitive headers redacted. |
 | `GET` | `/dlq/{event_id}/traces` | List chronological execution and validation traces for a specific event. |
-| `GET` | `/stats` | Return `received`, `delivered`, `deduplicated`, `pending_retry`, and `dead_letter` (supports `?include_validation=true` and `?include_by_source=true`). |
+| `GET` | `/stats` | Return `received`, `delivered`, `deduplicated`, `pending_retry`, and `dead_letter` from one explicit `BEGIN` SQLite WAL read transaction (supports `?include_validation=true`, `?include_by_source=true`, `?include_reconciliation=true`). Always emits response header `X-Reconciliation-Unmatched-Delta` using sign convention `total_events - (delivered + pending_retry + dead_letter + rejected_validation)` (`0` when balanced; negative allowed if corruption/over-accounting occurs). |
+| `GET` | `/reconcile/ids` | Return bounded `intake_ids`, `delivered_ids`, and `unprocessed_ids` from a single WAL snapshot for a capped window (max 7 days, `edge_slack_seconds=7200` default) with `(created_at, rowid)` keyset cursor pagination (`cursor` requires explicit pinned `since` and `until`; wider windows or malformed cursors return `422`). |
 | `GET` | `/health` | Check API and SQLite availability. |
 
 Example intake:
