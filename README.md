@@ -67,7 +67,7 @@ A: Webhook DLQ Shield saves each unique event before delivery and forwards the o
 Q: How do I verify the integrity of my events?
 A: Webhook DLQ Shield uses HMAC-SHA256 signatures to verify the integrity of your events. You can set `WEBHOOK_SECRET` to enable signature verification.
 Q: How do I get started with Webhook DLQ Shield?
-A: Start with the [Free Client-Side Webhook DLQ & Idempotency Lab](https://pabloian92.github.io/webhook-dlq-shield/?utm_source=github_readme&utm_medium=repo&utm_campaign=dlq_sprint14d), run the open-source FastAPI service via Docker, or get the [Production Blueprint ($99) / 72h Done-For-You VPS Install ($499)](https://pablian.gumroad.com/l/dtczmd?utm_source=github_readme&utm_medium=repo&utm_campaign=dlq_sprint14d) on Gumroad.
+A: Watch the [55-second Whiteboard Architecture Explainer on YouTube](https://youtu.be/7KVsctaMQR4), test the [Free Client-Side Webhook DLQ & Idempotency Lab](https://pabloian92.github.io/webhook-dlq-shield/?utm_source=github_readme&utm_medium=repo&utm_campaign=dlq_sprint14d), run the open-source FastAPI service via Docker, or get the [Production Blueprint ($99) / 72h Done-For-You VPS Install ($499)](https://pablian.gumroad.com/l/dtczmd?utm_source=github_readme&utm_medium=repo&utm_campaign=dlq_sprint14d) on Gumroad.
 
 ## Architecture
 ```mermaid
