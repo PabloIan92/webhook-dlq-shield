@@ -88,6 +88,16 @@ class Storage:
                 CREATE INDEX IF NOT EXISTS idx_traces_source ON traces(source, created_at);
                 CREATE INDEX IF NOT EXISTS idx_traces_status ON traces(status, created_at);
                 CREATE INDEX IF NOT EXISTS idx_traces_idem ON traces(idempotency_key, created_at);
+
+                CREATE TABLE IF NOT EXISTS idempotency_conflicts (
+                    source TEXT NOT NULL,
+                    dedupe_key TEXT NOT NULL,
+                    event_id TEXT NOT NULL,
+                    conflict_count INTEGER NOT NULL DEFAULT 1,
+                    first_seen_at REAL NOT NULL,
+                    last_seen_at REAL NOT NULL,
+                    PRIMARY KEY (source, dedupe_key)
+                );
             """)
             self._migrate_events_table_if_needed(db)
 
@@ -599,3 +609,68 @@ class Storage:
                 (event_id,),
             ).fetchall()
         return [self._format_trace_row(row) for row in rows]
+
+    def record_idempotency_conflict(
+        self,
+        source: str,
+        dedupe_key: str,
+        event_id: str,
+    ) -> dict[str, Any]:
+        """Atomically record a per-(source, idempotency_key) conflict and deduplicate alerting."""
+        now = time.time()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                db.execute(
+                    """INSERT INTO idempotency_conflicts
+                        (source, dedupe_key, event_id, conflict_count, first_seen_at, last_seen_at)
+                        VALUES (?, ?, ?, 1, ?, ?)
+                        ON CONFLICT(source, dedupe_key) DO UPDATE SET
+                            conflict_count = conflict_count + 1,
+                            last_seen_at = excluded.last_seen_at""",
+                    (source, dedupe_key, event_id, now, now),
+                )
+                row = self._row(
+                    db.execute(
+                        "SELECT * FROM idempotency_conflicts WHERE source=? AND dedupe_key=?",
+                        (source, dedupe_key),
+                    ).fetchone()
+                )
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+        assert row is not None
+        count = int(row["conflict_count"])
+        return {
+            "source": row["source"],
+            "idempotency_key": row["dedupe_key"],
+            "event_id": row["event_id"],
+            "conflict_count": count,
+            "first_conflict": count == 1,
+            "alert_deduplicated": count > 1,
+            "first_seen_at": row["first_seen_at"],
+            "last_seen_at": row["last_seen_at"],
+        }
+
+    def get_idempotency_conflict(self, source: str, dedupe_key: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = self._row(
+                db.execute(
+                    "SELECT * FROM idempotency_conflicts WHERE source=? AND dedupe_key=?",
+                    (source, dedupe_key),
+                ).fetchone()
+            )
+        if row is None:
+            return None
+        count = int(row["conflict_count"])
+        return {
+            "source": row["source"],
+            "idempotency_key": row["dedupe_key"],
+            "event_id": row["event_id"],
+            "conflict_count": count,
+            "first_conflict": count == 1,
+            "alert_deduplicated": count > 1,
+            "first_seen_at": row["first_seen_at"],
+            "last_seen_at": row["last_seen_at"],
+        }

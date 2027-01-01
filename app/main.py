@@ -13,6 +13,7 @@ from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 import httpx
 
+from app.alerts import alert_idempotency_conflict
 from app.config import Settings, load_settings
 from app.storage import Storage, VALID_EVENT_STATUSES
 from app.validation import (
@@ -209,6 +210,13 @@ def create_app(settings: Settings | None = None,
                     pass
             if existing_payload_hash != new_payload_hash:
                 # Idempotency key reused with a different payload
+                stored_prefix = existing_payload_hash[:12]
+                incoming_prefix = new_payload_hash[:12]
+                conflict = storage.record_idempotency_conflict(
+                    source, dedupe_key, event["id"]
+                )
+                conflict_count = conflict["conflict_count"]
+                alert_deduplicated = conflict["alert_deduplicated"]
                 trace = storage.record_trace(
                     event_id=event["id"],
                     idempotency_key=dedupe_key,
@@ -222,6 +230,32 @@ def create_app(settings: Settings | None = None,
                     error="Idempotency key reused with a different payload",
                     headers_redacted=redacted_headers,
                 )
+                if conflict["first_conflict"]:
+                    try:
+                        logger.warning(
+                            "idempotency_conflict_detected source=%s idempotency_key=%s event_id=%s existing_status=%s stored_hash_prefix=%s incoming_hash_prefix=%s",
+                            source,
+                            dedupe_key,
+                            event["id"],
+                            event["status"],
+                            stored_prefix,
+                            incoming_prefix,
+                        )
+                    except Exception:
+                        pass
+                    worker = getattr(request.app.state, "worker", None)
+                    if worker is not None and (
+                        settings.alert_webhook_url
+                        or (settings.telegram_bot_token and settings.telegram_chat_id)
+                    ):
+                        await alert_idempotency_conflict(
+                            worker.client,
+                            settings,
+                            event,
+                            stored_hash_prefix=stored_prefix,
+                            incoming_hash_prefix=incoming_prefix,
+                            conflict_count=conflict_count,
+                        )
                 return JSONResponse(
                     status_code=409,
                     content={
@@ -229,8 +263,11 @@ def create_app(settings: Settings | None = None,
                         "status": "idempotency_conflict",
                         "event_id": event["id"],
                         "idempotency_key": dedupe_key,
-                        "stored_hash_prefix": existing_payload_hash[:12],
-                        "incoming_hash_prefix": new_payload_hash[:12],
+                        "existing_status": event["status"],
+                        "stored_hash_prefix": stored_prefix,
+                        "incoming_hash_prefix": incoming_prefix,
+                        "conflict_count": conflict_count,
+                        "alert_deduplicated": alert_deduplicated,
                     },
                     headers={"X-Trace-Id": trace["trace_id"], "X-Idempotency-Key": dedupe_key},
                 )

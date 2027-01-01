@@ -1127,3 +1127,163 @@ def test_reconcile_ids_caps_window_and_paginates_with_keyset_cursor(factory):
         assert p2["unprocessed_ids"] == []
         assert p2["truncated"] is False
         assert p2["next_cursor"] is None
+
+
+# --- 409 idempotency_conflict existing_status & deduplicated alert tests ---
+
+def test_idempotency_conflict_reports_existing_status_across_event_states(factory):
+    """409 idempotency_conflict exposes stored event's current existing_status while preserving all legacy fields."""
+    # Delivery outcomes: ev-del -> 200 (delivered), ev-retry -> 503 (pending_retry), ev-dlq -> 500 (dead_letter with max_retries=0)
+    responses = [200, 503, 500]
+    app = factory(lambda req: httpx.Response(responses.pop(0)), max_retries=0)
+    with TestClient(app) as client:
+        # 1) delivered event
+        r_del = client.post("/webhooks/orders", content=b'{"id":1,"amt":10}', headers={"Idempotency-Key": "k-del"})
+        assert r_del.status_code == 202
+        c_del = client.post("/webhooks/orders", content=b'{"id":1,"amt":99}', headers={"Idempotency-Key": "k-del"})
+        assert c_del.status_code == 409
+        body_del = c_del.json()
+        assert body_del["detail"] == "Idempotency key reused with a different payload"
+        assert body_del["status"] == "idempotency_conflict"
+        assert body_del["event_id"] == r_del.json()["event_id"]
+        assert body_del["idempotency_key"] == "k-del"
+        assert body_del["existing_status"] == "delivered"
+        assert len(body_del["stored_hash_prefix"]) == 12
+        assert len(body_del["incoming_hash_prefix"]) == 12
+        assert body_del["stored_hash_prefix"] != body_del["incoming_hash_prefix"]
+        assert body_del["conflict_count"] == 1
+        assert body_del["alert_deduplicated"] is False
+
+        # 2) dead_letter event (max_retries=0 turns first failure directly into dead_letter)
+        r_dlq = client.post("/webhooks/orders", content=b'{"id":2,"amt":10}', headers={"Idempotency-Key": "k-dlq"})
+        assert r_dlq.status_code == 202
+        c_dlq = client.post("/webhooks/orders", content=b'{"id":2,"amt":20}', headers={"Idempotency-Key": "k-dlq"})
+        assert c_dlq.status_code == 409
+        assert c_dlq.json()["existing_status"] == "dead_letter"
+
+        # 3) pending_retry event (simulate event in pending_retry status)
+        ev_pending, inserted = app.state.storage.insert_event(
+            "orders", "k-pending", b'{"id":3,"amt":10}', "application/json"
+        )
+        assert inserted is True
+        c_pending = client.post("/webhooks/orders", content=b'{"id":3,"amt":30}', headers={"Idempotency-Key": "k-pending"})
+        assert c_pending.status_code == 409
+        assert c_pending.json()["existing_status"] == "pending_delivery"
+
+        # Transition to pending_retry and re-check existing_status dynamically reflects current state
+        claimed = app.state.storage.claim(ev_pending["id"], 30.0)
+        assert claimed is not None
+        app.state.storage.complete(
+            claimed["id"], claimed["attempts"], error="503",
+            max_retries=3, base_seconds=60.0, cap_seconds=300.0,
+        )
+        c_retry = client.post("/webhooks/orders", content=b'{"id":3,"amt":31}', headers={"Idempotency-Key": "k-pending"})
+        assert c_retry.status_code == 409
+        assert c_retry.json()["existing_status"] == "pending_retry"
+        assert c_retry.json()["conflict_count"] == 2
+        assert c_retry.json()["alert_deduplicated"] is True
+
+
+def test_idempotency_conflict_deduplicates_alerts_under_noisy_retries(factory, caplog):
+    """50 conflicting retries for the same (source, key) increment conflict_count 1..50 but fire only ONE alert and ONE warning log."""
+    import logging
+
+    alert_payloads = []
+    secret_payload_canary = "CANARY_MUTATED_PAYLOAD_DO_NOT_LEAK_7741"
+
+    def handler(request):
+        if str(request.url).endswith("/alert"):
+            alert_payloads.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200)
+        return httpx.Response(200)
+
+    app = factory(handler, alert_webhook_url="https://alerts.example/alert")
+    with TestClient(app) as client:
+        first = client.post(
+            "/webhooks/billing",
+            content=b'{"order_id":"ord-1","amount":100}',
+            headers={"Idempotency-Key": "noisy-key-1"},
+        )
+        assert first.status_code == 202
+
+        with caplog.at_level(logging.WARNING, logger="app.main"):
+            for attempt in range(1, 51):
+                resp = client.post(
+                    "/webhooks/billing",
+                    content=json.dumps({
+                        "order_id": "ord-1",
+                        "amount": 100 + attempt,
+                        "note": secret_payload_canary,
+                    }).encode("utf-8"),
+                    headers={"Idempotency-Key": "noisy-key-1"},
+                )
+                assert resp.status_code == 409
+                body = resp.json()
+                assert body["existing_status"] == "delivered"
+                assert body["conflict_count"] == attempt
+                assert body["alert_deduplicated"] is (attempt > 1)
+
+        # Strictly ONE webhook alert and ONE warning log despite 50 conflicting retries
+        assert len(alert_payloads) == 1
+        alert_text = alert_payloads[0]["text"]
+        assert "source=billing" in alert_text
+        assert "key=noisy-key-1" in alert_text
+        assert "existing_status=delivered" in alert_text
+        assert secret_payload_canary not in alert_text
+
+        warn_records = [
+            r for r in caplog.records
+            if "idempotency_conflict_detected" in r.getMessage()
+        ]
+        assert len(warn_records) == 1
+        assert secret_payload_canary not in caplog.text
+
+        # Persisted conflict row in SQLite matches count=50
+        stored_conflict = app.state.storage.get_idempotency_conflict("billing", "noisy-key-1")
+        assert stored_conflict is not None
+        assert stored_conflict["conflict_count"] == 50
+        assert stored_conflict["alert_deduplicated"] is True
+
+        # Per-source scoping: same key on a DIFFERENT source fires its own single alert
+        other_first = client.post(
+            "/webhooks/crm",
+            content=b'{"order_id":"ord-1","amount":100}',
+            headers={"Idempotency-Key": "noisy-key-1"},
+        )
+        assert other_first.status_code == 202
+        other_conflict = client.post(
+            "/webhooks/crm",
+            content=b'{"order_id":"ord-1","amount":999}',
+            headers={"Idempotency-Key": "noisy-key-1"},
+        )
+        assert other_conflict.status_code == 409
+        assert other_conflict.json()["conflict_count"] == 1
+        assert other_conflict.json()["alert_deduplicated"] is False
+        assert len(alert_payloads) == 2
+
+
+def test_idempotency_conflict_alert_failure_never_breaks_409(factory):
+    """If the alert webhook returns 500 or times out, intake still returns a clean 409 response."""
+    def handler(request):
+        if str(request.url).endswith("/alert"):
+            raise httpx.ConnectError("alert sink down", request=request)
+        return httpx.Response(200)
+
+    app = factory(handler, alert_webhook_url="https://alerts.example/alert")
+    with TestClient(app) as client:
+        assert client.post(
+            "/webhooks/stripe",
+            content=b'{"id":"evt_1","v":1}',
+            headers={"Idempotency-Key": "err-alert-key"},
+        ).status_code == 202
+        r = client.post(
+            "/webhooks/stripe",
+            content=b'{"id":"evt_1","v":2}',
+            headers={"Idempotency-Key": "err-alert-key"},
+        )
+        assert r.status_code == 409
+        body = r.json()
+        assert body["status"] == "idempotency_conflict"
+        assert body["existing_status"] == "delivered"
+        assert body["conflict_count"] == 1
+        assert body["alert_deduplicated"] is False
